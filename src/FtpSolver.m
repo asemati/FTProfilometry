@@ -1183,7 +1183,7 @@ methods (Access = public)
         for timestep = firstTimestep + 1:lastTimestep
             obj.imgData.curr = obj.readImage(timestep);
             obj.preprocessCurrentImage();
-            imgArr(:,:,timestep - firstTimestep + 2) = obj.imgData.curr;
+            imgArr(:,:,timestep - firstTimestep + 1) = obj.imgData.curr;
         end
     end
 
@@ -4209,7 +4209,7 @@ methods (Access = private, Static)
         output.waveletDivisions     = [];
         output.waveletSigma         = 0.65;
         output.waveletGamma         = 0.6;
-        output.filterWidthFrac      = 0.6;
+        output.filterWidthFrac      = 0.5;
         output.filterAspectRatio    = 1;
     end
 
