@@ -2482,7 +2482,7 @@ methods (Access = private)
         window = obj.periodsToPixels(settings.medianWindowPeriods, 5);
         window = 2*floor(window/2) + 1;
         gradMag = imgradient(phase);
-        residual = abs(gradMag - medfilt2(gradMag, [window window], 'symmetric'));
+        residual = abs(gradMag - movmedian(movmedian(gradMag, window, 1), window, 2));
         faults = residual > settings.residualFactor * median(residual, 'all');
     end
 
@@ -4246,7 +4246,7 @@ methods (Access = private, Static)
 
         % fault detection in unwrapAndFlag
         % lengths are in fringe periods
-        output.faultDetection.medianWindowPeriods = 1;    % median filter on the phase gradient magnitude
+        output.faultDetection.medianWindowPeriods = 1.5;  % median filter on the phase gradient magnitude
         output.faultDetection.residualFactor      = 1000; % residual threshold, as a multiple of its median
         output.faultDetection.lengthFor2DPeriods  = 0.6;  % fault length above which unwrap2D runs (method "2D")
         output.faultDetection.lengthToFlagPeriods = 0.2;  % fault length above which faults are recorded
