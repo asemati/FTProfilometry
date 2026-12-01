@@ -46,12 +46,12 @@ refIndex = find(heightVec == 0);
 fprintf("%d planes at heights (mm): %s\n", nPlanes, mat2str(heightVec'))
 
 if ~isfolder(imageFolder)
-    mkdir(imageFolder)
+    mkdir(imageFolder);
 end
 if numel(dir(fullfile(imageFolder, "*.tiff"))) ~= nPlanes
     imageSet = ncread(ncFile, "imageSet");      % 12-bit images stored as uint16
     for k = 1:nPlanes
-        imwrite(imageSet(:,:,k), fullfile(imageFolder, sprintf("image_%04d.tiff", k)));
+        imwrite(imageSet(:,:,k), fullfile(imageFolder, sprintf("image_%04d.tiff", k)), Compression='none');
     end
 end
 
@@ -93,7 +93,7 @@ calibCase.setOutputRectFromMargin(0, 0);
 % overlay the domains on the reference image
 calibCase.showDomains();
 % overlay the domains on an animation of the image sequence
-calibCase.animateRectifiedImages(1,nPlanes,2) 
+calibCase.animateRectifiedImages(1,nPlanes,2);
 
 
 %% 5. Phase correction for a calibration
@@ -110,18 +110,18 @@ calibCase.animateRectifiedImages(1,nPlanes,2)
 %
 % Peaks are counted from one edge of the uncropped image. On construction,
 % the solver chooses the tracked peak automatically. This peak is the first
-% one in the reference image that is (peakClearance*fringe period) pixels
-% away from the edge of the output window. peakClearance is 2.5 by default
-% and can be modified. Below, the automatic choice is shown first. However,
-% this peak falls outside of the unwrap margin in images 10 to 12. To
-% prevent this, peakClearance is set to 6, after which the solver
+% one in the reference image that is at least (peakClearance*fringe period)
+% pixels away from the edge of the output window. peakClearance is 2.5 by
+% default and can be modified. Below, the automatic choice is shown first.
+% However, this peak falls outside of the unwrap margin in images 10 to 12.
+% To prevent this, peakClearance is set to 6, after which the solver
 % recalculates the tracked peak index. The tracked peak index can also be
 % set manually. Note that changing the domain geometry (by calling
 % setOutputRectFromMargin for example) resets the tracked peak based on the
 % peakClearance value and the size of the output domain.
 
 calibCase.setPhaseCorrection(method="spatial");
-fprintf("Automatically chosen peak with default edge safety factor: %d\n", calibCase.phaseCorrOpts.trackedPeakInd)
+fprintf("Automatically chosen peak with default peak clearance: %d\n", calibCase.phaseCorrOpts.trackedPeakInd)
 
 calibCase.setPhaseCorrection(peakClearance=6);
 fprintf("Automatically chosen peak: %d\n", calibCase.phaseCorrOpts.trackedPeakInd)
@@ -180,7 +180,7 @@ set(gca, 'fontsize', 15)
 %
 %   h = a1*dPhi + a2*dPhi^2 + ...
 %
-% by least squares over the planes. Be default, there is no constant a0
+% by least squares over the planes. By default, there is no constant a0
 % term since the reference plane has zero phase by definition. Use
 % constOffset=true when calling calibratePoly() to add a constant term.
 %
@@ -258,7 +258,7 @@ d = calibCase.elevModel.d;
 % Every call to calibratePoly produces two things: pixelwise coefficients
 % and the surfaces that were fitted to these pixelwise coefficients. The
 % fitted surfaces can smooth over noise and erroneous phase results that
-% affect a small number of pixels, say from a spec of dirt on the
+% affect a small number of pixels, say from a speck of dirt on the
 % calibration surface. These surfaces are defined beyond the calibrated
 % region too, although there they are an extrapolation. The default setting
 % for a polynomial model is pixelwise, but this can be toggled on and off
@@ -370,9 +370,9 @@ outlierHeightsAndZero(refIndex) = true;
 figure
 hold on
 for m = 1:numel(modelNames)
-    h = plot(heightVec(~outlierHeightsAndZero), rmsError(~outlierHeightsAndZero, m), symbols(m) + "-", LineWidth=1.5);
+    lHndl = plot(heightVec(~outlierHeightsAndZero), rmsError(~outlierHeightsAndZero, m), symbols(m) + "-", LineWidth=1.5);
     plot(heightVec(outlierHeights), rmsError(outlierHeights, m), symbols(m), ...
-         Color=h.Color, MarkerFaceColor="none", HandleVisibility="off", LineWidth=2)
+         Color=lHndl.Color, MarkerFaceColor="none", HandleVisibility="off", LineWidth=2)
 end
 
 hold off

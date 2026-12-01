@@ -1,0 +1,40 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite the paper listed under preferred-citation."
+type: software
+title: "FTProfilometry"
+abstract: "MATLAB implementation of Fourier transform profilometry for measuring the topography of free liquid surfaces."
+version: "1.0"
+date-released: 2026-12-01
+license: MIT
+repository-code: "https://github.com/asemati/FTProfilometry"
+keywords:
+  - fringe projection profilometry
+  - Fourier transform profilometry
+  - free surface
+  - MATLAB
+authors:
+  - given-names: Ali
+    family-names: Semati
+    orcid: "https://orcid.org/0000-0001-7206-7616"
+preferred-citation:
+  type: article
+  title: "Simultaneous free-surface profilometry and subsurface velocimetry with fringe projection and PIV"
+  authors:
+    - given-names: Ali
+      family-names: Semati
+      orcid: "https://orcid.org/0000-0001-7206-7616"
+    - given-names: Adharsh
+      family-names: Shankaran
+    - given-names: Benjamin K.
+      family-names: Smeltzer
+    - given-names: Eirik
+      family-names: Æsøy
+    - given-names: R. Jason
+      family-names: Hearst
+    - given-names: Simen Å.
+      family-names: Ellingsen
+  journal: "Experiments in Fluids"
+  volume: 67
+  start: 120
+  year: 2026
+  doi: "10.1007/s00348-026-04242-x"

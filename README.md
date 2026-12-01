@@ -1,12 +1,10 @@
-# FtpSolver
+# FTProfilometry
 
-> Fourier Transform Profilometry for time-resolved reconstruction of surface elevation.
-
-`FtpSolver` is a MATLAB class that reconstructs surface elevation fields from
-sequences of fringe-pattern images using **Fourier Transform Profilometry (FTP)**.
-It is aimed at time-resolved measurements, for example, the global measurement of
-water waves, where a full height field must be recovered for every frame of a
-recording.
+FTProfilometry provides `FtpSolver`, a MATLAB class that reconstructs
+surface elevation fields from sequences of fringe-pattern images using
+**Fourier Transform Profilometry (FTP)**. It is optimized for long
+time-resolved recordings and can process frames in parallel while streaming
+results to disk.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/Workflow_dark.jpg">
@@ -19,11 +17,11 @@ recording.
   continuous wavelet demodulation.
 - **Two phase-to-height calibration models:** Takeda's model (`takeda`) and a pixel-wise polynomial fit (`polynomial`).
 - **Two phase-correction strategies:** spatial and temporal, for handling uncertainty in the absolute phase. 
-- **Multiple input formats:** standard image formats (`.png`, `.tiff`, `.bmp`, `.jpg`), plus LaVision DaVis `.set` and `.im7`.
-- **Camera calibration support**: reads pinhole and polynomial calibrations for real-world scaling and de-warping.
-- **Correction of height-induced lateral displacement**: a camera viewing the surface along a slanted ray samples a point that is displaced in-plane whenever the surface sits away from the reference plane. With a pinhole calibration available, calling `setParallaxCorrection(true)` back-projects every pixel to its true world position and resamples the height field onto the nominal mesh, removing that displacement regardless of camera tilt and position.
-- **Automatic outlier detection**: detects abnormally high phase gradients (usually due to debris on the surface) and stores the positions per timestep in `diagnostics.flaggedRegions`. 
-- **Analysis and output:** animation of surfaces/phase and export of results.
+- **Multiple input formats:** standard image formats (`.png`, `.tiff`, `.bmp`, `.jpg`), plus Phantom `.cine` and LaVision DaVis `.set` and `.im7`.
+- **Camera calibration support**: reads pinhole and polynomial camera calibrations for image rectification and mapping to world coordinates.
+- **Parallax correction**: corrects the height field so that each grid point holds the surface height at that point, not at the point displaced by the camera's slanted line of sight.
+- **Automatic phase fault detection**: detects residues in the phase (usually from steep gradients or debris on the surface), unwraps around them so their errors do not propagate, and records the affected regions per timestep in `diagnostics.flaggedRegions`. 
+- **Visualization and export:** animate the surface or phase, export videos, and save result fields in HDF5 format.
 
 
 ## Requirements
@@ -31,6 +29,7 @@ recording.
 - MATLAB R2024b or newer
 - Image Processing Toolbox
 - Computer Vision Toolbox
+- Parallel Computing Toolbox (optional)
 
 ### Third-party dependencies
 
@@ -43,6 +42,8 @@ gitclone('https://github.com/asemati/FTProfilometry')
 addpath(genpath('path/to/FTProfilometry'));
 ```
 The `readimx` library must also be added to the MATLAB path if required.
+
+For Phantom `.cine` files, the reader uses the MEX file `unpackCinePixels`. The repository includes a compiled version for Windows only. On Linux or macOS, compile it with `mex unpackCinePixels.c`. If the MEX file is not on MATLAB's path, `readCine` falls back to slower MATLAB code.
 
 ## Quick start
 
@@ -62,6 +63,27 @@ demoCase.solve();                     % run the full FTP pipeline over the solve
 demoCase.animate(1, 100, 10);         % animate timesteps 1–100 at 10 fps
 demoCase.writeCase();
 ```
+
+## Examples
+
+The `examples` folder holds two tutorials that run on a public dataset,
+[doi:10.18710/MWEHEM](https://doi.org/10.18710/MWEHEM) on DataverseNO. Each script is
+meant to be run one section at a time. Set `workDir` at the top to the folder holding
+the downloaded data.
+
+- **`VortexSheddingAndWaves.m`** processes a 600-frame recording of waves
+  interacting with the wake of a cylinder. It walks through most of the
+  solver's features, including unwrapping and fault detection, phase
+  correction, parallax correction, parallel runs and streaming, saving,
+  and reading the results back.
+- **`CalibrationTutorial.m`** builds the phase-to-height calibration from images of a
+  flat plane at twelve known heights, fits both Takeda's model and the polynomial
+  model, and compares them.
+
+The camera calibration and the phase-to-height calibration used by the vortex tutorial
+are included in `sampleData`, and so the vortex tutorial can be run without
+doing the calibration tutorial first.
+
 ## Typical workflow
 
 1. **Construct** the solver with a reference image, a data sequence, and geometry/scaling
@@ -79,7 +101,7 @@ before they are demodulated and so governs the cost of the computation, while
 `resizeFactorOutput` (default `0.5`) rescales the unwrapped phase before it is stored
 and so governs the size of everything that comes out of a run: the surface and phase
 stacks and the coordinate meshes. A 1000×600 computational
-domain therefore produces 500×300 output arrays at the default setting. Call `setGeometry(resizeFactorOutput=1)` to keep the full grid.
+domain therefore produces output arrays slightly under 500×300 at the default setting. Call `setGeometry(resizeFactorOutput=1)` to keep the full grid.
 
 ## Calibration
 
@@ -100,22 +122,29 @@ The calibration is built from a stack of reference planes at known heights (`hei
 | `drawCompDomain`                      | Interactively define the computational domain.        |
 | `calibrateTakeda` / `calibratePoly`   | Calibrate the phase-to-height model.                  |
 | `setSolveRange`                       | Restrict processing to a sub-range of frames.         |
-| `showTrackedPeaks`                    | Visualize the performance of the spatial phase correction technique.|
+| `showTrackedPeaks`                    | Show the peaks tracked by the spatial phase correction.|
 | `enableStreaming`                     | Keep at most `bufferLength` frames in memory and stream the results to disk during the run.|
+| `setParallel`                         | Process frames in parallel.                           |
+| `testFaultDetection`                  | Preview fault detection on selected frames.           |
 | `solve`                               | Run the full processing pipeline.                     |
 | `animate`                             | Visualize the reconstructed surface / phase.          |
 | `exportVideo`                         | Export a video of the surface / phase.                |
 | `writeCase`                           | Save results to HDF5 and `.mat` files.                |
-| `readData`                            | Read surface elevation / phase data `.h5` files.      |
+| `readData`                            | Read surface elevation / phase data from `.h5` result files.|
 
 
 ## Output format
 
-`writeCase()` writes results as HDF5 (`*_elevation.h5` and `*_phase.h5`) files. Use the helper function `FtpSolver.readData(filepath)` to read them back into MATLAB. The class object itself, minus the surface and phase data, is written to a `.mat` file. Coordinate arrays are written to a separate `coordinateMesh.mat` file and a log file is produced which contains the settings used by the solver.
+`writeCase()` writes results as HDF5 (`*_elevation.h5` and `*_phase.h5`) files.
+Use the helper function `FtpSolver.readData(filepath)` to read them back
+into MATLAB. The class object itself, minus the surface and phase data, is
+written to a `.mat` file. Coordinate arrays and diagnostics are written to
+separate `.mat` files and a log file is produced which contains the
+settings used by the solver.
 
 ## Citation
 This implementation is based on the FTP method described in:
-> Semati, A., Shankaran, A., Smeltzer, B.K., Aesoy, E., Hearst, R.J. and Ellingsen, S.A. (2026).
+> Semati, A., Shankaran, A., Smeltzer, B.K., Æsøy, E., Hearst, R.J. and Ellingsen, S.A.
 > *Simultaneous free-surface profilometry and subsurface velocimetry with fringe projection and PIV.*
 > Exp Fluids 67, 120 (2026)
 > https://doi.org/10.1007/s00348-026-04242-x

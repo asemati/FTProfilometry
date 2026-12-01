@@ -9,12 +9,12 @@ classdef FtpSolver < handle
 %
 %   WORKFLOW
 %     profCase = FtpSolver(caseID, ...
-%                             refPath="path/to/refImage.tiff", ...
-%                             dataPath="path/to/data.tiff", ...
-%                             resizeFactor=0.7, ...
-%                             compRect=[100 150 1500 1200], ...
-%                             camCalibPath="path/to/calibration.mat" ...
-%                             );
+%                          refPath="path/to/refImage.tiff", ...
+%                          dataPath="path/to/data.tiff", ...
+%                          resizeFactor=0.7, ...
+%                          compRect=[100 150 1500 1200], ...
+%                          camCalibPath="path/to/calibration.mat" ...
+%                          );
 %     profCase.drawCompDomain();
 %     profCase.setSaveFolder("path/to/results");
 %     profCase.solve();
@@ -23,6 +23,7 @@ classdef FtpSolver < handle
 %
 %   KEY METHODS
 %     solve             - Run the full processing pipeline
+%     setParallel       - Process frames in parallel
 %     drawCompDomain    - Interactively define the computational domain
 %     calibratePoly     - Calibrate phase-to-height model
 %     probe             - Extract time series at a spatial location
@@ -33,7 +34,8 @@ classdef FtpSolver < handle
 %
 %   DEPENDENCIES
 %     rectifyImagePinhole, readDavisCalibration
-%     unwrap2D (only for setUnwrapMethod("2D"))
+%     unwrap2D
+%     readCine (for Phantom .cine files)
 %     Davis readimx library (for .set and .im7 file formats)
 %     Image Processing Toolbox
 %     Computer Vision Toolbox
@@ -58,7 +60,6 @@ properties (SetAccess = private)
     demodOpts           % demodulation settings
     phaseCorrOpts       % phase correction settings and state
     procOpts            % preprocessing and pipeline settings and flags
-    loopState           % timestep bookkeeping
     cameraCalib         % camera calibration data
     worldCoords         % spatial coordinates
     elevModel           % phase to elevation conversion parameters
@@ -69,6 +70,60 @@ end
 %% ----------- Setup and calibration -----------
 methods (Access = public)
     function obj = FtpSolver(caseID, opts)
+    % Create a solver for one measurement case.
+    %   obj = FtpSolver(caseID, refPath=..., dataPath=..., camCalibPath=...)
+    %   reads the reference image and lists the frames of the dataset. It
+    %   then rectifies the reference image and, unless period is given,
+    %   detects the fringe period and orientation from it.
+    %
+    %   caseID            - name of the case, a valid MATLAB variable name.
+    %                       Names the output folder and files.
+    %   refPath           - reference image: the fringe pattern on a flat,
+    %                       undisturbed surface. A .set or .cine file is
+    %                       averaged over all its frames.
+    %   dataPath          - a .set or .cine file, or any one file of an
+    %                       image sequence. Every file with the same
+    %                       extension in that folder is taken as a frame,
+    %                       in file-name order.
+    %
+    %   Scale, exactly one of the two is required:
+    %   camCalibPath      - camera calibration, a DaVis .xml file or a .mat
+    %                       file holding a pinhole calibration (intrinsics
+    %                       and extrinsics). The images are rectified to a
+    %                       view straight down onto the reference plane,
+    %                       and coordinates are in mm.
+    %   mmPerPixel        - scale of the images when there is no camera
+    %                       calibration. mmPerPixel=1 gives coordinates in
+    %                       pixels.
+    %
+    %   Geometry:
+    %   compRect          - computational domain in the RAW frame,
+    %                       [x y width height]. [] uses the full image.
+    %   resizeFactor      - downsampling factor (between 0 and 1) applied
+    %                       to the images before processing to reduce
+    %                       computational cost
+    %   imgRotAngle       - angle, in degrees, by which the rectified image
+    %                       is turned, positive clockwise. The world
+    %                       coordinates of each pixel stay correct. Pinhole
+    %                       calibrations only.
+    %
+    %   Fringe pattern, detected from the reference image when period is
+    %   not given:
+    %   period            - fringe period in RAW-frame pixels
+    %   normalAxis        - "X" or "Y", the image axis along which the
+    %                       fringe intensity varies. Used only together
+    %                       with period. Without period, both are detected
+    %                       from the reference image.
+    %
+    %   Recordings with several cameras (DaVis):
+    %   camCalibInd       - which calibration to use in an xml file that
+    %                       holds several
+    %   dataCamInd        - camera index to read in the .set or .im7 data
+    %   refCamInd         - camera index to read in the .set or .im7 reference
+    %
+    %   burntPixelMask, burntPixelWeights - see setPreprocessing
+    %
+    %   Without refPath an empty object is returned.
         arguments
             caseID              {mustBeTextScalar}              = "default"
             opts.refPath        {mustBeTextScalar}              = ""
@@ -79,7 +134,7 @@ methods (Access = public)
             opts.resizeFactor   (1,1) double {mustBePositive, mustBeLessThanOrEqual(opts.resizeFactor, 1)} = 1
             opts.compRect       double                          = []
             opts.camCalibPath   {mustBeTextScalar}              = ""
-            opts.camCalibNum    (1,1) double                    = 1
+            opts.camCalibInd    (1,1) double                    = 1
             opts.dataCamInd     (1,1) {mustBeInteger}           = 1
             opts.refCamInd      (1,1) {mustBeInteger}           = 1
             opts.imgRotAngle    (1,1) double                    = 0
@@ -100,13 +155,11 @@ methods (Access = public)
         obj.phaseCorrOpts   = FtpSolver.defaultPhaseCorrOpts();
         obj.demodOpts       = FtpSolver.defaultDemodOpts();
         obj.procOpts        = FtpSolver.defaultProcOpts();
-        obj.loopState       = FtpSolver.defaultLoopState();
         obj.cameraCalib     = FtpSolver.defaultCameraCalib();
         obj.worldCoords     = FtpSolver.defaultWorldCoords();
         obj.elevModel       = FtpSolver.defaultElevModel();
         obj.outputConfig    = FtpSolver.defaultOutputConfig();
         obj.diagnostics     = FtpSolver.defaultDiagnostics();
-
 
         obj.procOpts.resizeFactor       = opts.resizeFactor;
         obj.procOpts.compRectOrg        = opts.compRect;
@@ -120,6 +173,18 @@ methods (Access = public)
             return   % bare construction used by loadobj()
         end
 
+        hasScale = ~isnan(opts.mmPerPixel);
+        hasCalib = strlength(opts.camCalibPath) > 0;
+        if ~hasScale && ~hasCalib
+            error("FtpSolver:noScale", ...
+                "Give a scale: a camera calibration (camCalibPath) or " + ...
+                "mmPerPixel. mmPerPixel=1 gives coordinates in pixels.")
+        elseif hasScale && hasCalib
+            error("FtpSolver:twoScales", ...
+                "Give either camCalibPath or mmPerPixel, not both. The " + ...
+                "camera calibration sets its own scale.")
+        end
+
         obj.readRefImage(opts.refPath)
         obj.initDataset(opts.dataPath)
 
@@ -130,7 +195,7 @@ methods (Access = public)
         end
 
         if strlength(opts.camCalibPath) > 0
-            obj.readCameraCalibration(opts.camCalibPath, opts.camCalibNum);
+            obj.readCameraCalibration(opts.camCalibPath, opts.camCalibInd);
         end
 
         if ~isempty(obj.procOpts.burntPixelMask)
@@ -389,20 +454,20 @@ methods (Access = public)
     %   Fourier method:
     %   filterWidthFrac    - radius of the bandpass filter across the
     %                        fringes, as a fraction of the carrier
-    %                        frequency, between 0 and 1 (default 0.6)
+    %                        frequency, between 0 and 1
     %   filterAspectRatio  - radius of the bandpass filter along the
-    %                        fringes divided by its radius across them;
-    %                        1 gives a circular filter, values above 1 an
-    %                        ellipse stretched along the fringes
+    %                        fringes divided by its radius across them.
+    %                        1 gives a circular filter, values above 1 give
+    %                        an ellipse stretched along the fringes
     %   Wavelet method:
     %   waveletWavelengths - [min max] fringe wavelength, in RAW-frame
     %                        pixels, spanned by the wavelet scales
     %   waveletDivisions   - number of scales between min and max
     %   waveletAngles      - wavelet orientations in degrees, mapped to
     %                        (-135, 45] for consistency with the Fourier
-    %                        method (default 0)
-    %   waveletSigma       - width of the Morlet wavelet (default 0.6)
-    %   waveletGamma       - anisotropy of the Morlet wavelet (default 1)
+    %                        method
+    %   waveletSigma       - width of the Morlet wavelet
+    %   waveletGamma       - anisotropy of the Morlet wavelet
         arguments
             obj
             opts.method             (1,1) string {mustBeMember(opts.method, ["fourier", "wavelet"])}
@@ -448,65 +513,36 @@ methods (Access = public)
         end
     end
 
-    function setUnwrapMethod(obj, method)
-    % Set the unwrapping algorithm.
-    %   "1D"   - unwrap row-wise, then column-wise (default)
-    %   "2D"   - as "1D", but when the 1-D result contains phase faults
-    %            longer than lengthFor2DPeriods fringe periods (see
-    %            setFaultDetection) it is replaced by the result of unwrap2D
-    %   "none" - leave the phase wrapped
+    function setUnwrapping(obj, state)
+        % Switch phase unwrapping on or off.
+        %   On: the phase is unwrapped along dimension 1 and then along
+        %   dimension 2, and the faults caused by residues are repaired in boxes
+        %   around them (see unwrapAndFlag). Off: the phase stays wrapped and
+        %   nothing is flagged.
         arguments
             obj
-            method (1,1) string {mustBeMember(method, ["1D", "2D", "none"])}
+            state (1,1) logical
         end
-        obj.procOpts.unwrapMethod = method;
+        obj.procOpts.unwrapping = state;
     end
 
     function setFaultDetection(obj, opts)
-    % Set how unwrapAndFlag detects and records phase faults.
-    %   setFaultDetection(residualFactor=500, lengthToFlagPeriods=0.5)
-    %   Options not named keep their current setting.
-    %   setFaultDetection() restores all defaults.
-    %   A pixel is marked as part of a fault when the phase gradient
-    %   magnitude there differs from its median-smoothed value by more
-    %   than residualFactor times the median of that difference. Lengths
-    %   are in fringe periods. A fault's length is set as half the number
-    %   of pixels it marks. See defaultProcOpts() for default values.
+    % Set how unwrapAndFlag repairs and records the faults caused by residues.
+    %   setFaultDetection(flagPaddingPeriods=2)
+    %   Every residue of the wrapped phase is paired with a residue of
+    %   opposite charge, or with the edge of the unwrap interior, and each
+    %   pair gets a residue box (see unwrapAndFlag).
     %
-    %   medianWindowPeriods - width of the median filter. The
-    %                         filter is made odd and at least 5 pixels wide
-    %
-    %   residualFactor      - threshold as a multiple of the median
-    %                         difference
-    %
-    %   lengthFor2DPeriods  - with setUnwrapMethod("2D"), fault length above
-    %                         which unwrap2D is used
-    %
-    %   lengthToFlagPeriods - fault length above which the faults of a frame
-    %                         are recorded in diagnostics.flaggedRegions
-    %
-    %   dilationPeriods     - padding added around recorded faults
-    %
-    %   closePeriods        - radius of the closing that merges nearby
-    %                         faults into one region
-    %
+    %   flagPaddingPeriods - padding, in fringe periods, added around the
+    %                        residue boxes for the regions recorded in
+    %                        diagnostics.flaggedRegions
         arguments
             obj
-            opts.medianWindowPeriods (1,1) double {mustBePositive}
-            opts.residualFactor      (1,1) double {mustBePositive}
-            opts.lengthFor2DPeriods  (1,1) double {mustBeNonnegative}
-            opts.lengthToFlagPeriods (1,1) double {mustBeNonnegative}
-            opts.dilationPeriods     (1,1) double {mustBeNonnegative}
-            opts.closePeriods        (1,1) double {mustBeNonnegative}
+            opts.flagPaddingPeriods (1,1) double {mustBeNonnegative} ...
+                            = obj.procOpts.faultDetection.flagPaddingPeriods
         end
-        if isempty(fieldnames(opts))
-            defaults = FtpSolver.defaultProcOpts();
-            obj.procOpts.faultDetection = defaults.faultDetection;
-            return
-        end
-        for name = string(fieldnames(opts))'
-            obj.procOpts.faultDetection.(name) = opts.(name);
-        end
+
+        obj.procOpts.faultDetection.flagPaddingPeriods = opts.flagPaddingPeriods;
     end
 
     function setPhaseCorrection(obj, opts)
@@ -651,7 +687,7 @@ methods (Access = public)
     end
 
     function enableStreaming(obj, bufferLength)
-    % Write results to disk during solve() instead of holding the whole run in memory.
+    % Write results to disk instead of holding the whole run in memory.
     %   Holds at most bufferLength timesteps in memory. solve() creates the
     %   result files in <saveFolder>/<caseID> at the start of the run and
     %   writes each buffer to them at its frame offset as soon as it is
@@ -672,9 +708,6 @@ methods (Access = public)
 
     function setSaveFolder(obj, folder)
     % Set the folder that results are saved to.
-    %   writeCase() writes into the subfolder <folder>/<caseID>, which is
-    %   created if needed. With streaming on, solve() also writes the
-    %   result files there while it runs.
         arguments
             obj
             folder {mustBeTextScalar}
@@ -689,12 +722,37 @@ methods (Access = public)
     end
 
     function setProgressReport(obj, state)
-    % Switch the per-frame progress report of solve() on or off (default on).
+    % Switch the per-frame progress report on or off.
         arguments
             obj
             state (1,1) logical
         end
         obj.outputConfig.reportProgressEnabled = state;
+    end
+
+    function setParallel(obj, nWorkers, opts)
+    % Choose how many frames are processed at the same time.
+    %   setParallel(4)                    four frames at a time
+    %   setParallel(4, readAhead=8)       keep up to 8 frames read ahead
+    %   setParallel(0)                    one frame at a time, no workers
+    %
+    %   nWorkers  - number of frames processed at the same time, each on
+    %               its own worker of MATLAB's background pool. The pool
+    %               has one worker without a Parallel Computing Toolbox
+    %               licence and one per physical core with it. A larger
+    %               nWorkers is reduced to the pool size with a warning.
+    %               0 processes the frames one by one without workers.
+    %   readAhead - number of frames read from file and held in memory
+    %               ahead of the workers. [] sets it equal to nWorkers.
+        arguments
+            obj
+            nWorkers        (1,1) double {mustBeInteger, mustBeNonnegative}
+            opts.readAhead  double {mustBeScalarOrEmpty, mustBeInteger, mustBePositive}
+        end
+        obj.procOpts.nWorkers = nWorkers;
+        if isfield(opts, 'readAhead')
+            obj.procOpts.readAhead = opts.readAhead;
+        end
     end
 
     function prepForCalibration(obj)
@@ -740,7 +798,6 @@ methods (Access = public)
         % carrier frequency on the reference plane (1/mm)
         f0 = 1 / (obj.fringe.period * obj.worldCoords.scaling.mmPerPixel);
 
-        % take the per-plane mean of the phase
         phaseVec = squeeze(mean(phaseCrop, [1, 2], 'omitmissing'));
         phaseVec = double(phaseVec(:));
 
@@ -764,8 +821,8 @@ methods (Access = public)
 
         [L, d] = FtpSolver.fitTakedaModel(phaseVec, heightVec, weights, f0, ...
             opts.boundsL, opts.boundsD, dScale);
-        
-        % Diagnostics
+
+        % diagnostics
         elevCrop = FtpSolver.evalTakedaElev(double(phaseCrop), L, d, f0);
 
         midY = floor((size(phaseCrop, 1) + 1) / 2);
@@ -787,7 +844,6 @@ methods (Access = public)
         meanAbsErr = squeeze(mean(abs(errorMat), [1 2]));
         meanAbsErr = meanAbsErr(:);
 
-        % store the model
         obj.elevModel.L = L;
         obj.elevModel.d = d;
         obj.elevModel.type = 'takeda';
@@ -823,7 +879,6 @@ methods (Access = public)
         [phaseCrop, heightVec, weights, geom] = obj.prepareCalibrationData( ...
             heightVec, opts.excludeHeights, opts.weights);
 
-        % Pixelwise weighted least-squares fit
         [rows, cols, nPlanes] = size(phaseCrop);
         phaseVec  = reshape(double(phaseCrop), rows*cols, nPlanes);
         weightMat = diag(weights);
@@ -849,16 +904,15 @@ methods (Access = public)
             coeffMat = cat(3, zeros(rows, cols), coeffMat);
         end
 
-        % Embed pixelwise coefficients into the RAW frame (NaN-padded)
+        % RAW frame, NaN outside the calibration region
         coeffMatOrg = NaN(geom.rawSize(1), geom.rawSize(2), size(coeffMat, 3));
         coeffMatOrg(geom.embedRows, geom.embedCols, :) = coeffMat;
 
-        % Smooth (second-order surfaces) coefficients
         surfaceCoeffs   = FtpSolver.fitCoeffSurfaces(coeffMatOrg);
         smoothCoeffCrop = FtpSolver.evalCoeffSurfaces(surfaceCoeffs, ...
             geom.pMeshX_crop, geom.pMeshY_crop);
 
-        % Diagnostics
+        % diagnostics
         elevCropSmooth = FtpSolver.evalPolyElev(phaseCrop, smoothCoeffCrop);
         midY = floor((size(phaseCrop, 1) + 1) / 2);
         midX = floor((size(phaseCrop, 2) + 1) / 2);
@@ -886,7 +940,6 @@ methods (Access = public)
         meanAbsErr = squeeze(mean(abs(errorMat), [1 2]));
         meanAbsErr = meanAbsErr(:);
 
-        % Store the model
         obj.elevModel.type = 'polynomial';
         obj.elevModel.poly.coeffMatOrg  = coeffMatOrg;
         obj.elevModel.poly.surfaceCoeffs = surfaceCoeffs;
@@ -914,48 +967,17 @@ methods (Access = public)
        % Prepares the reference image, then for every frame: load,
        % preprocess, demodulate, unwrap, phase-correct, convert to
        % elevation and store. Frames flagged as invalid are stored as NaN.
-       % With streaming on, the result files are created in the save
-       % folder at the start, and solve() writes each buffer to the result
-       % files as soon as it is full.
+       % With streaming on, the result files are created in the save folder
+       % at the start, and each buffer in written to the result files as
+       % soon as it is full.
 
         t0 = tic();
-
         fprintf("Case %s\n", obj.caseID)
 
         obj.prepareRun();
-
-        for timestep = obj.procOpts.solveRange(1):obj.procOpts.solveRange(2)
-            obj.loopState.timestep = timestep;
-            obj.loopState.stackInd = obj.loopState.stackInd + 1;
-
-            if obj.outputConfig.streaming && obj.loopState.stackInd > obj.outputConfig.bufferLength
-                obj.flushBuffer();
-                obj.loopState.stackInd = obj.loopState.stackInd - obj.outputConfig.bufferLength;
-                obj.loopState.bufferIndex = obj.loopState.bufferIndex + 1;
-            end
-            obj.reportProgress();
-
-            obj.imgData.curr = obj.readImage(timestep);
-            obj.loopState.discardFrame = obj.preprocessCurrentImage();
-
-            if obj.loopState.discardFrame
-                obj.storeData();     % write NaN frame
-                continue
-            end
-
-            obj.demodulate();
-            obj.unwrapAndFlag();
-            obj.correctPhase();
-            obj.calculateElevation();
-            obj.storeData();
-
-            obj.loopState.isFirstTimestep = false;
-        end
+        obj.processFrames();
         fprintf('\nDone\n')
 
-        if obj.outputConfig.streaming
-            obj.flushBuffer();
-        end
         obj.diagnostics.solveTime = toc(t0);
     end
 
@@ -970,9 +992,8 @@ methods (Access = public)
     %                                 phase correction failed
     %     <caseID>_log.txt          - solver settings and run summary
     %     <caseID>.mat              - the FtpSolver object, without data
-    %   With streaming on, the .h5 files are written by solve(); here
-    %   they are only checked for missing frames. Read result files with
-    %   FtpSolver.readData().
+    %   With streaming on, the .h5 files are written during the run and are
+    %   only checked here for missing frames.
         folder = obj.caseFolder();
         if ~isfolder(folder)
             mkdir(folder)
@@ -1014,7 +1035,6 @@ methods (Access = public)
         savedObj.phaseCorrOpts      = obj.phaseCorrOpts;
         savedObj.demodOpts          = obj.demodOpts;
         savedObj.procOpts           = obj.procOpts;
-        savedObj.loopState          = obj.loopState;
         savedObj.cameraCalib        = obj.cameraCalib;
         savedObj.worldCoords        = obj.worldCoords;
         savedObj.elevModel          = obj.elevModel;
@@ -1023,6 +1043,10 @@ methods (Access = public)
 
         savedObj.procOpts.burntPixelStruct  = [];
         savedObj.worldCoords.mesh           = [];
+        if isfield(savedObj.cameraCalib, 'mapCols')
+            savedObj.cameraCalib.mapCols    = [];
+            savedObj.cameraCalib.mapRows    = [];
+        end
         if isfield(savedObj.elevModel, 'poly')
             savedObj.elevModel.poly.coeffMatOrg = [];
             savedObj.elevModel.poly.coeffMat    = [];
@@ -1174,16 +1198,14 @@ methods (Access = public)
         end
 
         Nt = lastTimestep - firstTimestep + 1;
-        obj.imgData.curr = obj.readImage(firstTimestep);
-        obj.preprocessCurrentImage();
-        [Ny, Nx] = size(obj.imgData.curr);
+        img = FtpSolver.preprocessFrame(obj, obj.readImage(firstTimestep));
+        [Ny, Nx] = size(img);
         imgArr = zeros(Ny, Nx, Nt);
-        imgArr(:,:,1) = obj.imgData.curr;
+        imgArr(:,:,1) = img;
 
         for timestep = firstTimestep + 1:lastTimestep
-            obj.imgData.curr = obj.readImage(timestep);
-            obj.preprocessCurrentImage();
-            imgArr(:,:,timestep - firstTimestep + 1) = obj.imgData.curr;
+            img = FtpSolver.preprocessFrame(obj, obj.readImage(timestep));
+            imgArr(:,:,timestep - firstTimestep + 1) = img;
         end
     end
 
@@ -1196,7 +1218,7 @@ methods (Access = public)
         end
 
         img = obj.readImage(firstTimestep);
-        img = obj.rectify(img);
+        img = FtpSolver.rectifyFrame(obj, img);
 
         [Ny, Nx] = size(img);
         Nt = lastTimestep - firstTimestep + 1;
@@ -1205,13 +1227,13 @@ methods (Access = public)
 
         for timestep = firstTimestep + 1:lastTimestep
             img = obj.readImage(timestep);
-            img = obj.rectify(img);
+            img = FtpSolver.rectifyFrame(obj, img);
             imgArr(:,:,timestep - firstTimestep + 1) = img;
         end
     end
 end
 
-methods (Static)
+methods (Access = public, Static)
     function [data, fullSize] = readData(path, firstFrame, lastFrame)
     % Read elevation or phase frames from a result file written by writeCase.
     %   data = FtpSolver.readData(path) reads every frame.
@@ -1269,6 +1291,73 @@ methods (Static)
             [fullSize(1:2), lastFrame - firstFrame + 1]);
     end
 
+    function writeData(path, data, opts)
+    % Write a numeric array of up to three dimensions to an HDF5 file.
+    %   FtpSolver.writeData(path, data) creates a file holding a single
+    %   dataset, which FtpSolver.readData() reads back. The array is stored
+    %   in MATLAB order [row, column, frame]. row-major readers such as h5py
+    %   see the dimensions reversed. A 2-D array is stored with one frame.
+    %
+    %   Example:
+    %     FtpSolver.writeData("D:\results\waves.h5", elev, ...
+    %                         attributes=struct("units", "mm", "camFPS", 250));
+    %
+    %   Inputs:
+    %     path - file to write
+    %     data - numeric array, rows x cols x frames
+    %   Name-value options:
+    %     dataset     - name of the dataset in the file
+    %     datatype    - class stored in the file; data is converted to it
+    %     chunkFrames - frames per chunk. One frame per chunk makes reading
+    %                   single frames fast
+    %     deflate     - gzip compression level, 0 (none) to 9
+    %     attributes  - struct whose fields are written as attributes of the
+    %                   dataset; values must be numeric or text
+    %     overwrite   - replace an existing file instead of raising an error
+        arguments
+            path                {mustBeTextScalar}
+            data                {mustBeNumeric, mustBeReal, mustBeNonempty}
+            opts.dataset        (1,1) string = "data"
+            opts.datatype       (1,1) string {mustBeMember(opts.datatype, ...
+                ["double", "single", "int8", "uint8", "int16", "uint16", ...
+                "int32", "uint32", "int64", "uint64"])} = class(data)
+            opts.chunkFrames    (1,1) double {mustBeInteger, mustBePositive} = 1
+            opts.deflate        (1,1) double {mustBeInteger, mustBeInRange(opts.deflate, 0, 9)} = 0
+            opts.attributes     (1,1) struct = struct()
+            opts.overwrite      (1,1) logical = false
+        end
+
+        if ndims(data) > 3
+            error("writeData: data has %d dimensions. At most 3 are supported.", ndims(data))
+        end
+
+        path = string(path);
+        if isfile(path)
+            if ~opts.overwrite
+                error("writeData: %s already exists. Pass overwrite=true to replace it.", path)
+            end
+            delete(path);
+        end
+        folder = fileparts(path);
+        if strlength(folder) > 0 && ~isfolder(folder)
+            mkdir(folder);
+        end
+
+        dims = size(data, 1:3);
+        dataset = "/" + strip(opts.dataset, "left", "/");
+        chunk = [dims(1:2), min(opts.chunkFrames, dims(3))];
+        h5create(path, dataset, dims, 'Datatype', char(opts.datatype), ...
+            'ChunkSize', chunk, 'Deflate', opts.deflate);
+        h5write(path, dataset, cast(data, char(opts.datatype)));
+
+        % written first, so an attribute of the same name in opts.attributes replaces it
+        h5writeatt(path, dataset, "dimensionOrder", "MATLAB: [row, column, frame]. " + ...
+            "Row-major readers such as h5py: [frame, column, row].");
+        for name = string(fieldnames(opts.attributes))'
+            h5writeatt(path, dataset, name, opts.attributes.(name));
+        end
+    end
+
     function newObj = loadobj(fileObj)
         if isstruct(fileObj)
             newObj = FtpSolver("temp");
@@ -1278,12 +1367,17 @@ methods (Static)
             newObj.phaseCorrOpts    = fileObj.phaseCorrOpts;
             newObj.demodOpts        = fileObj.demodOpts;
             newObj.procOpts         = fileObj.procOpts;
-            newObj.loopState        = fileObj.loopState;
             newObj.cameraCalib      = fileObj.cameraCalib;
             newObj.worldCoords      = fileObj.worldCoords;
             newObj.elevModel        = fileObj.elevModel;
             newObj.outputConfig     = fileObj.outputConfig;
             newObj.diagnostics      = fileObj.diagnostics;
+
+            % precomputed data that saveobj leaves out
+            if ~isempty(newObj.procOpts.burntPixelMask)
+                newObj.prepBurntPixelInterp();
+            end
+            newObj.buildRectificationMap();
         else
             newObj = fileObj;
         end
@@ -1357,9 +1451,9 @@ methods (Access = public)
         for n = 1:N
             timestep = targetImages(n);
             img = obj.readImage(timestep);
-            img = obj.rectify(img);
+            img = FtpSolver.rectifyFrame(obj, img);
 
-            [peakVals, peakLocs] = detectFringePeaks(obj, img, lineInd);
+            [peakVals, peakLocs] = FtpSolver.detectFringePeaks(obj, img, lineInd);
 
             if strcmpi(obj.phaseCorrOpts.startEdge, 'right') || strcmpi(obj.phaseCorrOpts.startEdge, 'bottom')
                 peakLocs = flip(peakLocs);
@@ -1781,14 +1875,13 @@ methods (Access = public)
 
         pauseTime = 1/framerate;
 
-        obj.imgData.curr = obj.readImage(firstTimestep);
-        obj.preprocessCurrentImage();
+        img = FtpSolver.preprocessFrame(obj, obj.readImage(firstTimestep));
 
-        [values, edges] = histcounts(obj.imgData.curr, 'Normalization','cdf');
+        [values, edges] = histcounts(img, 'Normalization','cdf');
         maxThresh = 1.1*edges(find(values > 0.999, 1, 'first'));
         minThresh = edges(find(values > 0.001, 1, 'first'));
 
-        imHndl = imshow(obj.imgData.curr, [minThresh maxThresh], 'Parent', axHndl);
+        imHndl = imshow(img, [minThresh maxThresh], 'Parent', axHndl);
         title(num2str(firstTimestep))
         pause(pauseTime)
 
@@ -1797,10 +1890,9 @@ methods (Access = public)
                 break
             end
 
-            obj.imgData.curr = obj.readImage(timestep);
-            obj.preprocessCurrentImage();
+            img = FtpSolver.preprocessFrame(obj, obj.readImage(timestep));
 
-            set(imHndl, 'CData', obj.imgData.curr)
+            set(imHndl, 'CData', img)
             title(axHndl, num2str(timestep))
             pause(pauseTime)
         end
@@ -1831,7 +1923,7 @@ methods (Access = public)
             end
 
             img = obj.readImage(timestep);
-            img = obj.rectify(img);
+            img = FtpSolver.rectifyFrame(obj, img);
 
             if timestep == firstTimestep
                 imHndl = imshow(img, [0 maxThresh], 'Parent', axHndl);
@@ -1846,12 +1938,132 @@ methods (Access = public)
             pause(pauseTime)
         end
     end
+
+    function testFaultDetection(obj, timesteps)
+    % Show the residues, residue boxes and flagged regions of a few frames.
+    %   Runs each frame through the processing pipeline up to unwrapAndFlag
+    %   and shows one timestep at a time in four panels, all in the
+    %   computational domain without the unwrap margin:
+    %     1. the preprocessed fringe image
+    %     2. the wrapped phase with its residues (red +1, blue -1) and the
+    %        residue boxes
+    %     3. the unwrapped phase with the flagged regions
+    %     4. the faults left in the unwrapped phase, i.e. neighboring pixels
+    %        more than pi apart, with the residue boxes
+    %   The left and right arrow keys step through the timesteps. The phase
+    %   has no 2*pi correction.
+    %   Erases all results held in memory from a previous call to solve().
+        arguments
+            obj
+            timesteps (1,:) double {mustBeInteger, mustBePositive}
+        end
+        if ~obj.procOpts.unwrapping
+            error("Fault detection runs only when the phase is unwrapped. " + ...
+                "Call setUnwrapping(true).")
+        end
+
+        % prepareRun() allocates the result stacks for the whole solve
+        % range and, with streaming on, replaces the result files. With a
+        % solve range of one frame and streaming off it allocates one frame
+        % and writes nothing.
+        solveRange = obj.procOpts.solveRange;
+        streaming = obj.outputConfig.streaming;
+        obj.procOpts.solveRange = timesteps([1 1]);
+        obj.outputConfig.streaming = false;
+
+        obj.prepareRun();
+
+        obj.procOpts.solveRange = solveRange;
+        obj.outputConfig.streaming = streaming;
+        ctx = obj.frameContext();
+
+        % run the frames up to the unwrapping
+        nFrames = numel(timesteps);
+        frames = cell(1, nFrames);
+        for k = 1:nFrames
+            [img, ~, discarded] = FtpSolver.preprocessFrame(ctx, obj.readImage(timesteps(k)));
+            [rows, cols] = FtpSolver.interiorInds(ctx, size(img));
+            heading = sprintf("Timestep %d (%d of %d)", timesteps(k), k, nFrames);
+
+            if discarded
+                frames{k} = struct('discarded', true, 'image', img(rows, cols), ...
+                    'summary', heading + ": discarded, mean intensity above discardThreshold");
+                continue
+            end
+
+            [~, ~, frameDetails] = FtpSolver.unwrapAndFlag(ctx, FtpSolver.demodulate(ctx, img));
+            frameDetails.discarded = false;
+            frameDetails.image = img(rows, cols);
+
+            % neighbors more than pi apart
+            jumpDown = abs(diff(frameDetails.phase, 1, 1)) > pi;
+            jumpRight = abs(diff(frameDetails.phase, 1, 2)) > pi;
+            faults = false(size(frameDetails.phase));
+            faults(1:end - 1, :) = jumpDown;
+            faults(2:end, :) = faults(2:end, :) | jumpDown;
+            faults(:, 1:end - 1) = faults(:, 1:end - 1) | jumpRight;
+            faults(:, 2:end) = faults(:, 2:end) | jumpRight;
+            frameDetails.faults = faults;
+
+            inBox = false(size(frameDetails.phase));
+            for b = frameDetails.boxes.'
+                inBox(b(1):b(2), b(3):b(4)) = true;
+            end
+            nOutside = nnz(faults & ~inBox);
+
+            nResidues = nnz(frameDetails.charge);
+            nBoxes = size(frameDetails.boxes, 1);
+
+            switch frameDetails.repair
+                case "boxes"
+                    status = sprintf("boxes repaired, %d fault pixels outside them", nOutside);
+                case "fillFailed"
+                    status = "residues left after filling, whole interior unwrapped by unwrap2D";
+                otherwise
+                    status = "no residues";
+            end
+            frameDetails.summary = sprintf("%s: %d residues in %d boxes, %s", ...
+                heading, nResidues, nBoxes, status);
+            frames{k} = frameDetails;
+        end
+
+        % four panels which drawFaultFrame fills
+        fig = figure('Units', 'normalized', 'Position', [0.05 0.05 0.7 0.7]);
+        layout = tiledlayout(fig, 2, 2, 'TileSpacing', 'compact', 'Padding', 'compact');
+        panelTitles = ["Fringe image"
+                       "Wrapped phase, residues (red +1, blue -1) and residue boxes"
+                       "Unwrapped phase (rad) and flagged regions"
+                       "Neighbors more than pi apart and residue boxes"];
+        axesHandles = gobjects(1, 4);
+        images = gobjects(1, 4);
+        for k = 1:4
+            axesHandles(k) = nexttile(layout);
+            images(k) = imagesc(axesHandles(k), zeros(size(frames{1}.image)));
+            axis(axesHandles(k), 'image');
+            title(axesHandles(k), panelTitles(k));
+        end
+        colormap(axesHandles(1), gray());
+        colormap(axesHandles(2), gray());
+        clim(axesHandles(2), [-pi pi]);
+        colorbar(axesHandles(3));
+        colormap(axesHandles(4), [0 0 0; 1 0 0]);
+        clim(axesHandles(4), [0 1]);
+        linkaxes(axesHandles);
+
+        fig.UserData = struct('frames', {frames}, 'index', 0, ...
+            'axesHandles', axesHandles, 'images', images, 'layout', layout, ...
+            'overlays', gobjects(0));
+        fig.WindowKeyPressFcn = @(src, event) FtpSolver.drawFaultFrame(src, ...
+            strcmp(event.Key, 'rightarrow') - strcmp(event.Key, 'leftarrow'));
+        FtpSolver.drawFaultFrame(fig, 1);
+    end
+
 end
 
 %% ----------- Internal: solve() pipeline -----------
 methods (Access = private)
     function prepareRun(obj)
-    % Reset loop and and prepare everything solve() needs before its loop.
+    % Reset loop and prepare everything solve() needs before its loop.
     %  Validates the settings, resets the loop state and diagnostics, and
     %  refreshes the geometry (reloading the images and camera mesh of a
     %  case loaded from a .mat file). Then prepares, peak-tracks and
@@ -1896,11 +2108,6 @@ methods (Access = private)
             end
         end
 
-        obj.loopState.stackInd = 0;
-        obj.loopState.bufferIndex = 1;
-        obj.loopState.isFirstTimestep = true;
-        obj.elevData.curr = [];
-        obj.phaseData.curr = [];
         obj.diagnostics.flaggedRegions = struct('timestep', {}, 'rects', {});
         obj.diagnostics.phaseCorrectionFailures = struct('timestep', {}, 'candidates', {});
         obj.diagnostics.solveTime = [];
@@ -1913,7 +2120,7 @@ methods (Access = private)
         % refresh coordinate mesh if running a case loaded from a .mat file
         if ~isfield(obj.worldCoords.mesh, 'xOrg')
             if strlength(obj.cameraCalib.path) > 0 && strcmpi(obj.cameraCalib.type, 'pinhole')
-                obj.readCameraCalibration(obj.cameraCalib.path, obj.cameraCalib.camNum);
+                obj.readCameraCalibration(obj.cameraCalib.path, obj.cameraCalib.camInd);
             end
         end
         % refresh images if running a case loaded from a .mat file
@@ -1945,7 +2152,7 @@ methods (Access = private)
                 ];
             coeffMat = imcrop3(coeffMat, compRect3);
             coeffMat = FtpSolver.shrinkArr(coeffMat, rf_o, 'bilinear', Antialiasing=false);
-            obj.elevModel.poly.coeffMat = coeffMat;
+            obj.elevModel.poly.coeffMat = single(coeffMat);
         end
 
         % ray geometry of the 2-D parallax error correction
@@ -1954,6 +2161,16 @@ methods (Access = private)
                 && isfield(obj.cameraCalib, 'intrinsics') ...
                 && min(size(obj.imgData.ref)) >= 2
             obj.prepareParallaxGeometry();
+        end
+
+        % The unwrap margin is NaN after unwrapAndFlag and is left out of
+        % the parallax resampling. Without unwrapping it is not masked.
+        if obj.procOpts.parallaxCorrection && obj.outputConfig.elevStorage ...
+                && isfield(obj.cameraCalib, 'intrinsics') ...
+                && ~obj.procOpts.unwrapping
+            warning("FtpSolver:parallaxCorrectionWithoutUnwrap", ...
+                "Parallax error correction is on but unwrapping is disabled. " + ...
+                "The unwrap margin is not masked and is included in the resampling.")
         end
 
         % preallocate stacks
@@ -2092,6 +2309,7 @@ methods (Access = private)
     function demodulateRef(obj)
         if strcmpi(obj.demodOpts.method, 'fourier')
             obj.demodulateRefFourier();
+            obj.phaseData.waveletFilters = [];
         elseif strcmpi(obj.demodOpts.method, 'wavelet')
             obj.demodulateRefWavelet();
         else
@@ -2130,7 +2348,7 @@ methods (Access = private)
                 [alongFringePad * (nyRef > 1), acrossFringePad * (nxRef > 1)];
         end
     
-        refPadded = obj.padImage(obj.imgData.ref);
+        refPadded = FtpSolver.padImage(obj, obj.imgData.ref);
         [ny, nx] = size(refPadded);
 
         kxv = 2*pi/nx * [0:floor(nx/2), -ceil(nx/2)+1:-1];
@@ -2151,26 +2369,40 @@ methods (Access = private)
 
         % elliptical distance: 1 on the filter edge, where the gain is 1/e
         kr = sqrt((kAcross/(omega*acrossFrac)).^2 + (kAlong/(omega*alongFrac)).^2);
-        obj.phaseData.bandpassFilter = exp(-kr.^8);
+        bandpass = exp(-kr.^8);
+        bandpass(bandpass < 1e-12) = 0;
+        obj.phaseData.bandpassFilter = single(bandpass);
 
-        obj.phaseData.refComplexCoeffs = obj.cropPadding( ...
+        obj.phaseData.refComplexCoeffs = FtpSolver.cropPadding(obj, ...
             ifft2(obj.phaseData.bandpassFilter .* fft2(refPadded)));
     end
 
     function demodulateRefWavelet(obj)
     % Wavelet ridge of the reference image.
-    %   Runs the Morlet CWT over demodOpts.waveletScales/waveletAngles,
-    %   picks the maximum-amplitude (scale, angle) per pixel, smooths that
-    %   ridge and interpolates the complex coefficients between the four
-    %   neighboring (scale, angle) planes. Result is stored in
-    %   phaseData.refComplexCoeffs.
+    %   Builds the Morlet filters for demodOpts.waveletScales and
+    %   waveletAngles (morletFilters) and runs the CWT of the reference
+    %   image with them. For each pixel it picks the (scale, angle) of
+    %   maximum amplitude, smooths that ridge and interpolates the complex
+    %   coefficients between the four neighboring (scale, angle) planes.
+    %
+    %   Sets:
+    %     phaseData.waveletFilters   - Fourier-domain filters
+    %     phaseData.waveletPadding   - padding of the image on every side
+    %                                  before the transform (pixels)
+    %     phaseData.refComplexCoeffs - complex reference coefficients on
+    %                                  the ridge
 
         [Ny, Nx] = size(obj.imgData.ref);
-        % Demodulate reference image
-        W4D = obj.morletCWT(obj.imgData.ref, ...
+
+        % Filters for the size of the reference image
+        [obj.phaseData.waveletFilters, obj.phaseData.waveletPadding] = ...
+            FtpSolver.morletFilters(size(obj.imgData.ref), ...
             obj.demodOpts.waveletScales, obj.demodOpts.waveletAngles, ...
-            obj.demodOpts.waveletSigma, obj.demodOpts.waveletGamma, ...
-            obj.fringe.normalAxis);
+            obj.demodOpts.waveletSigma, obj.demodOpts.waveletGamma);
+
+        % Demodulate reference image
+        W4D = FtpSolver.morletCWT(obj.imgData.ref, obj.phaseData.waveletFilters, ...
+            obj.phaseData.waveletPadding, obj.fringe.normalAxis);
         W4D_abs = abs(W4D);
 
         % For each pixel, find the (scale, angle) at which the amplitude of
@@ -2178,72 +2410,35 @@ methods (Access = private)
         % extracting the phase
         nScales = size(W4D, 3);
         nAngles = size(W4D, 4);   % 1 for 1-D input regardless of waveletAngles
-        sigma_s = 2;              % Smoothing for scale map
-        sigma_a = 2;              % Smoothing for angle map
+        sigma_s = 2;              % smoothing of the scale map
+        sigma_a = 2;              % smoothing of the angle map
 
-        % --- Decompose and smooth the index maps ---
         [~, maxInd] = max(W4D_abs, [], [3 4], 'linear');
         [~, ~, scale_idx_raw, angle_idx_raw] = ind2sub(size(W4D), maxInd);
-
-
-        % Apply Gaussian smoothing to get fractional scale and angle maps
         s_smooth = imgaussfilt(double(scale_idx_raw), sigma_s);
         a_smooth = imgaussfilt(double(angle_idx_raw), sigma_a);
-
-        % Clamp to stay within valid array bounds [1, N-0.001]
         s_smooth = max(1, min(nScales - 0.001, s_smooth));
         a_smooth = max(1, min(nAngles - 0.001, a_smooth));
 
-        % Bilinear interpolation
+        % interpolate the complex coefficients bilinearly between the four
+        % (scale, angle) planes around the smoothed ridge
         [I, J] = ndgrid(1:Ny, 1:Nx);
-
-        % Find the 4 integer neighbors for every pixel
         s_low = floor(s_smooth); s_high = min(nScales, s_low + 1);
         a_low = floor(a_smooth); a_high = min(nAngles, a_low + 1);
+        u = s_smooth - s_low;
+        v = a_smooth - a_low;
 
-        % Calculate weights
-        u = s_smooth - s_low; % scale weight
-        v = a_smooth - a_low; % angle weight
+        idx00 = sub2ind(size(W4D), I, J, s_low,  a_low);
+        idx10 = sub2ind(size(W4D), I, J, s_high, a_low);
+        idx01 = sub2ind(size(W4D), I, J, s_low,  a_high);
+        idx11 = sub2ind(size(W4D), I, J, s_high, a_high);
 
-        % Get linear indices for the 4 neighbors in the 4D array
-        idx00 = sub2ind(size(W4D), I, J, s_low,  a_low);  % Low Scale, Low Angle
-        idx10 = sub2ind(size(W4D), I, J, s_high, a_low);  % High Scale, Low Angle
-        idx01 = sub2ind(size(W4D), I, J, s_low,  a_high); % Low Scale, High Angle
-        idx11 = sub2ind(size(W4D), I, J, s_high, a_high); % High Scale, High Angle
-
-        % Bilinear blend of complex coefficients
-        W_interp = (1-u).*(1-v).*W4D(idx00) + ... % Point (0,0)
-            u .*(1-v).*W4D(idx10) + ... % Point (1,0)
-            (1-u).* v  .*W4D(idx01) + ... % Point (0,1)
-            u .* v  .*W4D(idx11);       % Point (1,1)
+        W_interp = (1-u).*(1-v).*W4D(idx00) + ...
+            u .*(1-v).*W4D(idx10) + ...
+            (1-u).* v  .*W4D(idx01) + ...
+            u .* v  .*W4D(idx11);
 
         obj.phaseData.refComplexCoeffs = W_interp;
-    end
-
-    function imgPadded = padImage(obj, img)
-        % Pad an image before Fourier demodulation.
-        %   Applies symmetric padding in the direction along the fringe
-        %   pattern and zero padding across it.
-
-        if obj.procOpts.dcSubtraction
-            padValue = 0;
-        else
-            padValue = mean(img, 'all');
-        end
-
-        if strcmpi(obj.fringe.normalAxis, 'Y')
-            imgPadded = padarray(img, [obj.phaseData.fourierPadding(1), 0], padValue);
-            imgPadded = padarray(imgPadded, [0, obj.phaseData.fourierPadding(2)], 'symmetric');
-        else
-            imgPadded = padarray(img, [0, obj.phaseData.fourierPadding(2)], padValue);
-            imgPadded = padarray(imgPadded, [obj.phaseData.fourierPadding(1), 0], 'symmetric');
-        end
-    end
-
-    function arr = cropPadding(obj, arr)
-        % Remove the padding added by padImage().
-        pad = obj.phaseData.fourierPadding;
-        arr = arr(pad(1) + 1:end - pad(1), pad(2) + 1:end - pad(2));
     end
 
     function prepareParallaxGeometry(obj)
@@ -2281,238 +2476,1099 @@ methods (Access = private)
             'slopeCol', Ainv(1,1)*a + Ainv(1,2)*b);
     end
 
-    function discardFrame = preprocessCurrentImage(obj)
-    % Bring imgData.curr into the computational frame.
-    %  Interpolates bad pixels, applies the camera calibration
-    %  (polynomial dewarp or pinhole undistort + rectify), flags the
-    %  frame for discarding, locates the spatial phase-correction peaks
-    %  in the RAW frame, then resizes, crops and removes the DC
-    %  component.
+    function processFrames(obj)
+    % Process the frames of solveRange and store the results in frame order.
+    %   Frames are read in this function, up to procOpts.readAhead frames
+    %   ahead of the workers. processFrame() takes each image to its phase
+    %   and, without the temporal phase correction, its elevation. It runs
+    %   on the background pool, or in this function when procOpts.nWorkers
+    %   is 0. Results arrive in any order and wait in 'results' until all
+    %   earlier frames are stored. The temporal phase correction needs the
+    %   corrected phase of the frame before, so its 2*pi jump count is found
+    %   in this function, frame by frame, and finishFrame() then converts the
+    %   phase to elevation on a worker.
 
-        obj.imgData.curr = obj.rectify(obj.imgData.curr);
+        solveRange = obj.procOpts.solveRange;
+        nFrames = diff(solveRange) + 1;
+        streaming = obj.outputConfig.streaming;
+        bufferLength = obj.outputConfig.bufferLength;
+        storeElev = obj.outputConfig.elevStorage;
+        storePhase = obj.outputConfig.phaseStorage;
+        temporal = strcmpi(obj.phaseCorrOpts.method, 'temporal');
+        numSamples = obj.phaseCorrOpts.numSamples;
+
+        [pool, nWorkers] = obj.getWorkerPool();
+        ctx = obj.frameContext();
+
+        if nWorkers == 0
+            readAhead = 1;
+        elseif isempty(obj.procOpts.readAhead)
+            readAhead = nWorkers;
+        else
+            readAhead = obj.procOpts.readAhead;
+        end
+        % limit on frames handed out but not yet stored
+        maxUnstored = max(1, 2*nWorkers);
+
+        images  = cell(1, nFrames);     % frames read ahead, waiting for a worker
+        results = cell(1, nFrames);     % processed frames waiting to be corrected or stored
+        isComplete = false(1, nFrames); % the frame is ready to store
+
+        % next frame to read, process, correct and store (1 = first frame
+        % of solveRange)
+        nextRead = 1;
+        nextProcess = 1;
+        nextCorrect = 1;
+        nextStore = 1;
+
+        % jobs running on the workers: a future per job, with the job's
+        % kind (1 = processFrame, 2 = finishFrame) and frame index
+        futures = [];
+        jobs = zeros(0, 2);
+
+        prevSamples = [];   % temporal correction: corrected samples of the previous valid frame
+        stackInd = 0;       % position of the last stored frame in the result stacks
+        bufferIndex = 1;
+
+        % Each pass corrects, hands out and stores whatever is ready, then
+        % collects a finished job. A new frame is read only when nothing
+        % else can progress, since readImage blocks this function and the
+        % workers would be left waiting.
+        while nextStore <= nFrames
+            progressed = false;
+
+            % temporal phase correction
+            while temporal && nextCorrect <= nFrames && ~isempty(results{nextCorrect})
+                result = results{nextCorrect};
+                needsElev = storeElev && ~result.discarded;
+                if needsElev && nWorkers > 0 && numel(futures) >= nWorkers
+                    break   % no free worker for the elevation yet
+                end
+
+                nJumps = 0;
+                if ~result.discarded
+                    [nJumps, result.correctionFailed, result.candidates] = ...
+                        FtpSolver.temporalJumpCount(prevSamples, result.phaseSamples, numSamples);
+                    prevSamples = result.phaseSamples + 2*pi*nJumps;
+                end
+
+                if needsElev && nWorkers == 0
+                    result.elev = FtpSolver.finishFrame(ctx, result.phase, nJumps);
+                elseif needsElev
+                    future = parfeval(pool, @FtpSolver.finishFrame, 1, ...
+                        ctx, result.phase, nJumps);
+                    if isempty(futures)
+                        futures = future;
+                    else
+                        futures(end + 1) = future; %#ok<AGROW>
+                    end
+                    jobs(end + 1, :) = [2, nextCorrect]; %#ok<AGROW>
+                end
+                % ready unless its elevation is still being computed on a worker
+                isComplete(nextCorrect) = ~needsElev || nWorkers == 0;
+
+                if storePhase && ~result.discarded
+                    result.phase = single(result.phase + 2*pi*nJumps);
+                else
+                    result.phase = [];
+                end
+                results{nextCorrect} = result;
+                nextCorrect = nextCorrect + 1;
+                progressed = true;
+            end
+
+            % hand the frames read ahead to free workers
+            while nextProcess < nextRead && nextProcess - nextStore < maxUnstored ...
+                    && (nWorkers == 0 || numel(futures) < nWorkers)
+                if nWorkers == 0
+                    results{nextProcess} = FtpSolver.processFrame(ctx, images{nextProcess});
+                    isComplete(nextProcess) = ~temporal;
+                else
+                    future = parfeval(pool, @FtpSolver.processFrame, 1, ...
+                        ctx, images{nextProcess});
+                    if isempty(futures)
+                        futures = future;
+                    else
+                        futures(end + 1) = future; %#ok<AGROW>
+                    end
+                    jobs(end + 1, :) = [1, nextProcess]; %#ok<AGROW>
+                end
+                images{nextProcess} = [];
+                nextProcess = nextProcess + 1;
+                progressed = true;
+            end
+
+            % store the finished frames
+            while nextStore <= nFrames && isComplete(nextStore)
+                if streaming && stackInd == bufferLength
+                    obj.flushBuffer(bufferIndex);
+                    stackInd = 0;
+                    bufferIndex = bufferIndex + 1;
+                end
+                stackInd = stackInd + 1;
+                timestep = solveRange(1) + nextStore - 1;
+                obj.storeFrame(stackInd, timestep, results{nextStore});
+                obj.reportProgress(timestep);
+                results{nextStore} = [];
+                nextStore = nextStore + 1;
+                progressed = true;
+            end
+
+            if progressed
+                continue
+            end
+
+            canRead = nextRead <= nFrames && nextRead - nextProcess < readAhead;
+
+            % collect a finished job, without waiting while there is a
+            % frame to read
+            if ~isempty(futures)
+                if canRead
+                    [jobInd, output] = fetchNext(futures, 0);
+                else
+                    [jobInd, output] = fetchNext(futures);
+                end
+                if ~isempty(jobInd)
+                    frameInd = jobs(jobInd, 2);
+                    if jobs(jobInd, 1) == 1
+                        results{frameInd} = output;
+                        isComplete(frameInd) = ~temporal;
+                    else
+                        results{frameInd}.elev = output;
+                        isComplete(frameInd) = true;
+                    end
+                    futures(jobInd) = [];
+                    jobs(jobInd, :) = [];
+                    continue    % use the new result before reading another frame
+                end
+            end
+
+            % read the next frame
+            if canRead
+                images{nextRead} = obj.readImage(solveRange(1) + nextRead - 1);
+                nextRead = nextRead + 1;
+                continue
+            end
+
+            error("FtpSolver:stalled", ...
+                "Internal error: frame %d is neither being read nor processed.", ...
+                solveRange(1) + nextStore - 1)
+        end
+
+        if streaming
+            obj.flushBuffer(bufferIndex);
+        end
+    end
+
+    function storeFrame(obj, stackInd, timestep, result)
+    % Store the results of one frame at position stackInd of the stacks.
+    %   The stacks are preallocated with NaN, so a discarded frame is left
+    %   as it is. Possible unwrapping faults and a failed phase correction
+    %   are added to the diagnostics.
+        if ~result.discarded
+            if obj.outputConfig.phaseStorage
+                obj.phaseData.stack(:, :, stackInd) = result.phase;
+            end
+            if obj.outputConfig.elevStorage
+                obj.elevData.stack(:, :, stackInd) = result.elev;
+            end
+        end
+
+        if obj.outputConfig.imageStorage
+            obj.imgData.stack(:, :, stackInd) = result.image;
+        end
+
+        if ~isempty(result.flaggedRects)
+            obj.diagnostics.flaggedRegions(end + 1) = struct( ...
+                'timestep', timestep, 'rects', result.flaggedRects);
+        end
+        if result.correctionFailed
+            obj.diagnostics.phaseCorrectionFailures(end + 1) = struct( ...
+                'timestep', timestep, 'candidates', result.candidates);
+        end
+    end
+
+    function ctx = frameContext(obj)
+    % Collect everything the per-frame functions need into a plain struct.
+    %   The fields have the names of the solver's properties and hold the
+    %   settings and the reference-image data prepared by prepareRun().
+    %   The workers get this struct instead of the solver object, so they
+    %   cannot change the object, and arrays that no frame needs are left
+    %   out.
+        ctx.source = obj.source;
+        ctx.procOpts = obj.procOpts;
+        ctx.fringe = obj.fringe;
+        ctx.demodOpts = obj.demodOpts;
+        ctx.phaseCorrOpts = obj.phaseCorrOpts;
+        ctx.cameraCalib = obj.cameraCalib;
+        ctx.outputConfig = obj.outputConfig;
+
+        ctx.worldCoords = obj.worldCoords;
+        if isfield(ctx.worldCoords.mesh, 'xOrg')
+            ctx.worldCoords.mesh = rmfield(ctx.worldCoords.mesh, {'xOrg', 'yOrg'});
+        end
+
+        ctx.elevModel = obj.elevModel;
+        if isfield(ctx.elevModel, 'poly')
+            ctx.elevModel.poly.coeffMatOrg = [];
+        end
+
+        ctx.phaseData = struct( ...
+            'bandpassFilter', obj.phaseData.bandpassFilter, ...
+            'refComplexCoeffs', obj.phaseData.refComplexCoeffs, ...
+            'fourierPadding', obj.phaseData.fourierPadding, ...
+            'waveletFilters', obj.phaseData.waveletFilters, ...
+            'waveletPadding', obj.phaseData.waveletPadding);
+        ctx.refSize = size(obj.imgData.ref);
+    end
+
+    function [pool, nWorkers] = getWorkerPool(obj)
+    % MATLAB's background pool and the number of its workers to use.
+    %   Returns nWorkers = 0 and an empty pool for a run without workers.
+    %   nWorkers is capped at the size of the pool, which has one worker
+    %   without a Parallel Computing Toolbox licence.
+        nWorkers = obj.procOpts.nWorkers;
+        pool = [];
+        if nWorkers == 0
+            return
+        end
+
+        pool = backgroundPool();
+        if nWorkers > pool.NumWorkers
+            warning("FtpSolver:fewerWorkers", ...
+                "The background pool has %d workers. Using %d workers instead of %d.", ...
+                pool.NumWorkers, pool.NumWorkers, nWorkers)
+            nWorkers = pool.NumWorkers;
+        end
+    end
+
+    function reportProgress(obj, timestep)
+    % Print the number of the frame that was just stored.
+        if ~obj.outputConfig.reportProgressEnabled
+            return
+        end
+        textstring = sprintf('Processing image %5d...', timestep);
+        if timestep > obj.procOpts.solveRange(1)
+            textstringOld = sprintf('Processing image %5d...', timestep - 1);
+            fprintf(repmat('\b', 1, numel(textstringOld)))
+            fprintf(textstring)
+        else
+            % first timestep
+            fprintf(textstring)
+        end
+    end
+
+    function flushBuffer(obj, bufferIndex)
+    % Write the buffer held in memory to the result files.
+    %   Writes the output subarray of each stored stack into its result
+    %   file at the frame offset of buffer number bufferIndex, then
+    %   reallocates the stacks for the next buffer unless this was the
+    %   last one.
+
+        solveRange = obj.procOpts.solveRange;
+        bufferLength = obj.outputConfig.bufferLength;
+        nTimesteps = diff(solveRange) + 1;
+        nBuffers = ceil(nTimesteps / bufferLength);
+        firstFrame = (bufferIndex - 1)*bufferLength + 1;     % frame index in the file
+
+        if obj.outputConfig.elevStorage
+            nInBuffer = size(obj.elevData.stack, 3);
+        else
+            nInBuffer = size(obj.phaseData.stack, 3);
+        end
+
+        for quantity = obj.storedQuantities()
+            frames = obj.outputSubarray(quantity, solveRange(1), ...
+                solveRange(1) + nInBuffer - 1);
+            obj.writeFrames(quantity, frames, firstFrame);
+        end
+
+        if bufferIndex == nBuffers
+            return
+        end
+
+        % the last buffer holds whatever timesteps remain
+        if bufferIndex == nBuffers - 1
+            nextBufferLength = nTimesteps - bufferIndex*bufferLength;
+        else
+            nextBufferLength = bufferLength;
+        end
+        obj.allocateStacks(nextBufferLength)
+    end
+
+    function refreshAutoPeak(obj)
+    % Fill an empty phaseCorrOpts.trackedPeakInd with the automatic choice, if one exists.
+        if isempty(obj.phaseCorrOpts.trackedPeakInd)
+            optInd = obj.findOptimalPeakInd();
+            if ~isnan(optInd)
+                obj.phaseCorrOpts.trackedPeakInd = optInd;
+            end
+        end
+    end
+
+    function [optInd, isSafeLine, peakLocsCell] = findOptimalPeakInd(obj, peakInd)
+    % Find which phase-correction peaks can be tracked inside the output domain.
+    %
+    %   [optInd, isSafeLine, peakLocsCell] = findOptimalPeakInd(obj, peakInd)
+    %
+    %   Detects the reference peaks on every phase-correction line. A peak
+    %   is eligible if it lies inside the output domain and at least
+    %   phaseCorrOpts.peakClearance fringe periods from the start edge. The
+    %   first and last peaks on a line are never eligible, because the
+    %   local period in locateRefPeaks needs a peak on each side.
+    %
+    %   optInd        - recommended trackedPeakInd: the largest, over the
+    %                   lines, of the first eligible peak on each line. NaN
+    %                   when no line has an eligible peak, or when the
+    %                   reference image, fringe period, fringe normal axis,
+    %                   correction lines or domains are not set yet.
+    %   isSafeLine    - true on the lines where peakInd is eligible. All
+    %                   false when peakInd is omitted or empty.
+    %   peakLocsCell  - detected peak positions on each line, RAW frame,
+    %                   flipped for startEdge "right" or "bottom"
+
+        if nargin < 2
+            peakInd = [];
+        end
+
+        nLines = length(obj.phaseCorrOpts.lineInds);
+        optInd = nan;
+        isSafeLine = false(1, nLines);
+        peakLocsCell = cell(1, nLines);
+
+        if isempty(obj.imgData.refRaw) || nLines == 0 ...
+                || ~isfield(obj.fringe, 'periodOrg') ...
+                || isempty(obj.fringe.periodOrg) ...
+                || isnan(obj.fringe.periodOrg) ...
+                || strlength(string(obj.fringe.normalAxis)) == 0 ...
+                || isempty(obj.procOpts.compRectOrg) ...
+                || isempty(obj.procOpts.outputRectOrg)
+            return
+        end
+
+        % safe window along the pattern normal axis, RAW frame
         compRectOrg = obj.procOpts.compRectOrg;
+        outputRectOrg = obj.procOpts.outputRectOrg;
+        if strcmpi(obj.fringe.normalAxis, 'X')
+            winStart = compRectOrg(1) + outputRectOrg(1) - 1;
+            winEnd   = winStart + outputRectOrg(3);
+        else
+            winStart = compRectOrg(2) + outputRectOrg(2) - 1;
+            winEnd   = winStart + outputRectOrg(4);
+        end
+
+        safetyDist = obj.phaseCorrOpts.peakClearance * obj.fringe.periodOrg;
+
+        % the starting edge is winEnd for 'right'/'bottom' (where the peak
+        % trains are flipped) and winStart otherwise
+        if strcmpi(obj.phaseCorrOpts.startEdge, 'right') || strcmpi(obj.phaseCorrOpts.startEdge, 'bottom')
+            safeLo = winStart;
+            safeHi = winEnd - safetyDist;
+        else
+            safeLo = winStart + safetyDist;
+            safeHi = winEnd;
+        end
+
+        % detect and evaluate every line
+        optIndsPerLine = nan(1, nLines);
+        for i = 1:nLines
+            [~, peakLocs] = FtpSolver.detectFringePeaks(obj, obj.imgData.refRaw, obj.phaseCorrOpts.lineInds(i));
+
+            if strcmpi(obj.phaseCorrOpts.startEdge, 'right') || strcmpi(obj.phaseCorrOpts.startEdge, 'bottom')
+                peakLocs = flip(peakLocs);
+            end
+
+            peakLocsCell{i} = peakLocs;
+
+            % inside the safe window, with a neighbor on each side
+            eligible = peakLocs >= safeLo & peakLocs <= safeHi;
+            if ~isempty(eligible)
+                eligible(1) = false;
+                eligible(end) = false;
+            end
+
+            firstEligible = find(eligible, 1, 'first');
+            if ~isempty(firstEligible)
+                optIndsPerLine(i) = firstEligible;
+            end
+
+            if ~isempty(peakInd) && peakInd >= 2 && peakInd <= length(peakLocs) - 1
+                isSafeLine(i) = eligible(peakInd);
+            end
+        end
+
+        if ~all(isnan(optIndsPerLine))
+            optInd = max(optIndsPerLine);   % NaN lines are ignored by max
+        end
+    end
+
+end
+
+%% ----------- Internal: per-frame pipeline -----------
+methods (Static, Hidden)
+    function result = processFrame(ctx, img)
+    % Process one frame, from the raw image to its phase and elevation.
+    %   Called by processFrames(), on a worker when solving in parallel.
+    %   Inputs:
+    %     ctx           - frame context (see frameContext)
+    %     img           - the frame as read from file
+    %   Output: a struct with fields
+    %     discarded        - true if the frame exceeded discardThreshold
+    %     image            - COMP-frame image, if images are stored
+    %     phase            - STACK-frame phase. With the temporal phase
+    %                        correction it has no 2*pi correction yet
+    %     phaseSamples     - phase at the temporal correction's sample
+    %                        points (temporal method only)
+    %     elev             - elevation, if stored. Left empty with the
+    %                        temporal method, where finishFrame() computes
+    %                        it once the 2*pi correction is known
+    %     flaggedRects     - bounding boxes of possible unwrapping faults
+    %     correctionFailed - true if the spatial phase correction failed
+    %     candidates       - jump counts behind a failed phase correction
+
+        result = struct('discarded', false, 'image', [], 'phase', [], ...
+            'phaseSamples', [], 'elev', [], 'flaggedRects', [], ...
+            'correctionFailed', false, 'candidates', []);
+
+        [img, currPeakLocs, result.discarded] = ...
+            FtpSolver.preprocessFrame(ctx, img);
+
+        if ctx.outputConfig.imageStorage
+            result.image = single(img);
+        end
+        if result.discarded
+            return
+        end
+
+        phase = FtpSolver.demodulate(ctx, img);
+        [phase, result.flaggedRects] = FtpSolver.unwrapAndFlag(ctx, phase);
+
+        switch ctx.phaseCorrOpts.method
+            case "temporal"
+                % the 2*pi correction depends on the previous frame, so
+                % processFrames() applies it when it has the frames in order
+                result.phaseSamples = FtpSolver.temporalSamples(ctx, phase);
+                result.phase = phase;
+                return
+            case "spatial"
+                [nJumps, result.correctionFailed, result.candidates] = ...
+                    FtpSolver.spatialJumpCount(ctx, phase, currPeakLocs);
+                phase = phase + 2*pi*nJumps;
+        end
+
+        if ctx.outputConfig.phaseStorage
+            result.phase = single(phase);
+        end
+        result.elev = single(FtpSolver.calculateElevation(ctx, phase));
+    end
+
+    function elev = finishFrame(ctx, phase, nJumps)
+    % Elevation of a frame whose 2*pi correction was found after processFrame().
+    %   Second stage of the temporal phase correction: adds nJumps
+    %   multiples of 2*pi to the phase and converts it to elevation.
+
+        elev = single(FtpSolver.calculateElevation(ctx, phase + 2*pi*nJumps));
+    end
+end
+
+methods (Static, Access = private)
+    function img = rectifyFrame(ctx, img)
+    % Interpolate any burnt pixels and map a raw camera image onto the world plane.
+    %   Polynomial calibration: dewarp. Pinhole calibration: one bilinear
+    %   interpolation through the precomputed map of buildRectificationMap,
+    %   which removes the lens distortion and applies the projective
+    %   transform together. Without a camera calibration the image is
+    %   returned as it is.
+        img = single(img);
+        if ~isempty(ctx.procOpts.burntPixelMask)
+            img = FtpSolver.interpBurntPixels(ctx, img);
+        end
+        if strcmpi(ctx.cameraCalib.type, 'polynomial')
+            img = interp2(ctx.cameraCalib.Gx, ctx.cameraCalib.Gy, img, ctx.cameraCalib.GSx, ctx.cameraCalib.GSy, 'linear');
+            img(isnan(img)) = 0;
+        elseif strcmpi(ctx.cameraCalib.type, 'pinhole')
+            img = interp2(img, ctx.cameraCalib.mapCols, ctx.cameraCalib.mapRows, 'linear', 0);
+        end
+    end
+
+    function img = interpBurntPixels(ctx, img)
+    % Fill the burnt pixels using the weights from prepBurntPixelInterp().
+        lin = ctx.procOpts.burntPixelStruct.linIdx;
+        bLin = ctx.procOpts.burntPixelStruct.boundaryIdx;
+        W = ctx.procOpts.burntPixelStruct.weights;
+
+        img(lin) = W * img(bLin);
+    end
+
+    function [img, currPeakLocs, discardFrame] = preprocessFrame(ctx, img)
+    % Bring a frame into the computational frame.
+    %  Interpolates bad pixels, applies the camera calibration
+    %  (rectifyFrame), flags the frame for discarding, locates the
+    %  spatial phase-correction peaks in the RAW frame, then resizes,
+    %  crops and removes the DC component.
+    %  currPeakLocs holds the position of the tracked peak on every
+    %  phase-correction line (NaN where it was not found). It is empty
+    %  unless the spatial phase correction is selected.
+
+        img = FtpSolver.rectifyFrame(ctx, img);
+        compRectOrg = ctx.procOpts.compRectOrg;
 
         discardFrame = false;
         % check if image should be discarded
-        if ~isempty(obj.procOpts.discardThreshold)
-            imageMean = mean(imcrop(obj.imgData.curr, compRectOrg), 'all', 'omitmissing');
-            if imageMean > obj.procOpts.discardThreshold
+        if ~isempty(ctx.procOpts.discardThreshold)
+            imgMean = mean(imcrop(img, compRectOrg), 'all', 'omitmissing');
+            if imgMean > ctx.procOpts.discardThreshold
                 discardFrame = true;
             end
         end
 
-        if strcmpi(obj.phaseCorrOpts.method, 'spatial') && ~discardFrame
-            obj.phaseCorrOpts.currPeakLocs = zeros(1, length(obj.phaseCorrOpts.lineInds));
-            for i = 1:length(obj.phaseCorrOpts.lineInds)
-                [~, peakLocs] = detectFringePeaks(obj, obj.imgData.curr, obj.phaseCorrOpts.lineInds(i));
+        currPeakLocs = [];
+        if strcmpi(ctx.phaseCorrOpts.method, 'spatial') && ~discardFrame
+            currPeakLocs = zeros(1, length(ctx.phaseCorrOpts.lineInds));
+            for i = 1:length(ctx.phaseCorrOpts.lineInds)
+                [~, peakLocs] = FtpSolver.detectFringePeaks(ctx, img, ctx.phaseCorrOpts.lineInds(i));
 
-                if strcmpi(obj.phaseCorrOpts.startEdge, 'right') || strcmpi(obj.phaseCorrOpts.startEdge, 'bottom')
+                if strcmpi(ctx.phaseCorrOpts.startEdge, 'right') || strcmpi(ctx.phaseCorrOpts.startEdge, 'bottom')
                     peakLocs = flip(peakLocs);
                 end
-                if length(peakLocs) >= obj.phaseCorrOpts.trackedPeakInd
-                    obj.phaseCorrOpts.currPeakLocs(i) = peakLocs(obj.phaseCorrOpts.trackedPeakInd);
+                if length(peakLocs) >= ctx.phaseCorrOpts.trackedPeakInd
+                    currPeakLocs(i) = peakLocs(ctx.phaseCorrOpts.trackedPeakInd);
                 else
-                    obj.phaseCorrOpts.currPeakLocs(i) = nan;
+                    currPeakLocs(i) = nan;
                 end
             end
         end
-        if obj.procOpts.resizeFactor ~= 1
-            obj.imgData.curr = FtpSolver.shrinkArr(obj.imgData.curr, obj.procOpts.resizeFactor);
+        if ctx.procOpts.resizeFactor ~= 1
+            img = FtpSolver.shrinkArr(img, ctx.procOpts.resizeFactor);
         end
 
-        if ~isempty(obj.procOpts.compRect)
-            obj.imgData.curr = imcrop(obj.imgData.curr, obj.procOpts.compRect);
+        if ~isempty(ctx.procOpts.compRect)
+            img = imcrop(img, ctx.procOpts.compRect);
         end
 
         % store the image without background subtraction if it is invalid
-        if obj.procOpts.dcSubtraction && ~discardFrame
-            obj.imgData.curr = obj.subtractDC(obj.imgData.curr, ...
-                obj.fringe.period);
+        if ctx.procOpts.dcSubtraction && ~discardFrame
+            img = FtpSolver.subtractDC(img, ctx.fringe.period);
         end
     end
 
-    function demodulate(obj)
-        if strcmpi(obj.demodOpts.method, 'fourier')
-            obj.demodulateFourier();
-        elseif strcmpi(obj.demodOpts.method, 'wavelet')
-            obj.demodulateWavelet();
+    function [peakVals, peakLocs] = detectFringePeaks(ctx, img, lineInd)
+        compRectOrg = ctx.procOpts.compRectOrg;
+        if strcmpi(ctx.fringe.normalAxis, 'X')
+            cropStart = compRectOrg(1);
+            cropEnd = compRectOrg(1) + compRectOrg(3);
+            phaseCorrLine = double(img(lineInd, :));
+        else
+            cropStart = compRectOrg(2);
+            cropEnd = compRectOrg(2) + compRectOrg(4);
+            phaseCorrLine = double(img(:, lineInd));
+        end
+
+        segment = phaseCorrLine(cropStart:cropEnd);
+        [minHeight, minProm] = FtpSolver.peakThresholds(segment, ...
+            ctx.phaseCorrOpts.peakMinFrac, ctx.phaseCorrOpts.peakPromFrac);
+
+        isPeak = islocalmax(phaseCorrLine, ...
+                            'MinProminence', minProm, ...
+                            'MinSeparation', 0.6*ctx.fringe.periodOrg, ...
+                            'FlatSelection', 'first');
+        peakLocs = find(isPeak & phaseCorrLine > minHeight);
+        peakVals = phaseCorrLine(peakLocs);
+    end
+
+    function imgPadded = padImage(ctx, img)
+        % Pad an image before Fourier demodulation.
+        %   Applies symmetric padding in the direction along the fringe
+        %   pattern and zero padding across it.
+
+        if ctx.procOpts.dcSubtraction
+            padValue = 0;
+        else
+            padValue = mean(img, 'all');
+        end
+
+        if strcmpi(ctx.fringe.normalAxis, 'Y')
+            imgPadded = padarray(img, [ctx.phaseData.fourierPadding(1), 0], padValue);
+            imgPadded = padarray(imgPadded, [0, ctx.phaseData.fourierPadding(2)], 'symmetric');
+        else
+            imgPadded = padarray(img, [0, ctx.phaseData.fourierPadding(2)], padValue);
+            imgPadded = padarray(imgPadded, [ctx.phaseData.fourierPadding(1), 0], 'symmetric');
+        end
+    end
+
+    function arr = cropPadding(ctx, arr)
+        % Remove the padding added by padImage().
+        pad = ctx.phaseData.fourierPadding;
+        arr = arr(pad(1) + 1:end - pad(1), pad(2) + 1:end - pad(2));
+    end
+
+    function phase = demodulate(ctx, img)
+    % Wrapped phase of a COMP-frame image relative to the reference.
+        if strcmpi(ctx.demodOpts.method, 'fourier')
+            phase = FtpSolver.demodulateFourier(ctx, img);
+        elseif strcmpi(ctx.demodOpts.method, 'wavelet')
+            phase = FtpSolver.demodulateWavelet(ctx, img);
         else
             error("Invalid demodulation method")
         end
     end
 
-    function demodulateFourier(obj)
-    % Find the phase of the current image relative to the reference.
+    function delPhi = demodulateFourier(ctx, img)
+    % Find the phase of an image relative to the reference.
     % The band-pass filter and the complex reference coefficients are
-    % precomputed by demodulateRefFourier. Only the current image is
+    % precomputed by demodulateRefFourier. Only the given image is
     % processed here.
 
         % Band-pass and inverse transform
-        currPadded = obj.padImage(obj.imgData.curr);
-        hI = obj.cropPadding( ...
-            ifft2(obj.phaseData.bandpassFilter .* fft2(currPadded)));
+        imgPadded = FtpSolver.padImage(ctx, img);
+        hI = FtpSolver.cropPadding(ctx, ...
+            ifft2(ctx.phaseData.bandpassFilter .* fft2(imgPadded)));
 
         % Phase difference relative to the reference
-        delPhi = angle(hI .* conj(obj.phaseData.refComplexCoeffs));
-
-        if strcmpi(obj.phaseCorrOpts.method, 'temporal')
-            obj.phaseData.prev = obj.phaseData.curr;
-        end
-
-        obj.phaseData.curr = delPhi;
+        delPhi = angle(hI .* conj(ctx.phaseData.refComplexCoeffs));
     end
 
-    function demodulateWavelet(obj)
-    % Wavelet phase of the current frame.
+    function delPhi = demodulateWavelet(ctx, img)
+    % Wavelet phase of an image relative to the reference.
     %  Same ridge extraction and bilinear (scale, angle) interpolation as
-    %  demodulateRefWavelet, applied to imgData.curr; phaseData.curr is
-    %  set to the phase relative to the reference coefficients.
+    %  demodulateRefWavelet, applied to img.
 
-        [Ny, Nx] = size(obj.imgData.curr);
+        [Ny, Nx] = size(img);
 
-         W4D = obj.morletCWT(obj.imgData.curr, ...
-             obj.demodOpts.waveletScales, obj.demodOpts.waveletAngles, ...
-             obj.demodOpts.waveletSigma, obj.demodOpts.waveletGamma, ...
-             obj.fringe.normalAxis);
-         W4D_abs = abs(W4D);
+        W4D = FtpSolver.morletCWT(img, ctx.phaseData.waveletFilters, ...
+            ctx.phaseData.waveletPadding, ctx.fringe.normalAxis);
+        W4D_abs = abs(W4D);
 
-         % For each pixel, find the (scale, angle) at which the amplitude of
-         % the wavelet transform is maximal, then smooth the ridge before
-         % extracting the phase.
-         nScales = size(W4D, 3);
-         nAngles = size(W4D, 4);   % 1 for 1-D input regardless of waveletAngles
-         sigma_s = 2;              % Smoothing for scale map
-         sigma_a = 2;              % Smoothing for angle map
+        % For each pixel, find the (scale, angle) at which the amplitude of
+        % the wavelet transform is maximal, then smooth the ridge before
+        % extracting the phase
+        nScales = size(W4D, 3);
+        nAngles = size(W4D, 4);   % 1 for 1-D input regardless of waveletAngles
+        sigma_s = 2;              % smoothing of the scale map
+        sigma_a = 2;              % smoothing of the angle map
 
-         % --- Decompose and smooth the index maps ---
-         [~, maxInd] = max(W4D_abs, [], [3 4], 'linear');
-         [~, ~, scale_idx_raw, angle_idx_raw] = ind2sub(size(W4D), maxInd);
+        [~, maxInd] = max(W4D_abs, [], [3 4], 'linear');
+        [~, ~, scale_idx_raw, angle_idx_raw] = ind2sub(size(W4D), maxInd);
+        s_smooth = imgaussfilt(double(scale_idx_raw), sigma_s);
+        a_smooth = imgaussfilt(double(angle_idx_raw), sigma_a);
+        s_smooth = max(1, min(nScales - 0.001, s_smooth));
+        a_smooth = max(1, min(nAngles - 0.001, a_smooth));
 
-         % Apply Gaussian smoothing to get fractional scale and angle maps
-         s_smooth = imgaussfilt(double(scale_idx_raw), sigma_s);
-         a_smooth = imgaussfilt(double(angle_idx_raw), sigma_a);
+        % interpolate the complex coefficients bilinearly between the four
+        % (scale, angle) planes around the smoothed ridge
+        [I, J] = ndgrid(1:Ny, 1:Nx);
+        s_low = floor(s_smooth); s_high = min(nScales, s_low + 1);
+        a_low = floor(a_smooth); a_high = min(nAngles, a_low + 1);
+        u = s_smooth - s_low;
+        v = a_smooth - a_low;
 
-         % Clamp to stay within valid array bounds [1, N-0.001]
-         s_smooth = max(1, min(nScales - 0.001, s_smooth));
-         a_smooth = max(1, min(nAngles - 0.001, a_smooth));
+        idx00 = sub2ind(size(W4D), I, J, s_low,  a_low);
+        idx10 = sub2ind(size(W4D), I, J, s_high, a_low);
+        idx01 = sub2ind(size(W4D), I, J, s_low,  a_high);
+        idx11 = sub2ind(size(W4D), I, J, s_high, a_high);
 
-         % Bilinear interpolation
-         [I, J] = ndgrid(1:Ny, 1:Nx);
+        W_interp = (1-u).*(1-v).*W4D(idx00) + ...
+            u .*(1-v).*W4D(idx10) + ...
+            (1-u).* v  .*W4D(idx01) + ...
+            u .* v  .*W4D(idx11);
 
-         % Find the 4 integer neighbors for every pixel
-         s_low = floor(s_smooth); s_high = min(nScales, s_low + 1);
-         a_low = floor(a_smooth); a_high = min(nAngles, a_low + 1);
-
-         % Calculate weights
-         u = s_smooth - s_low; % scale weight
-         v = a_smooth - a_low; % angle weight
-
-         % Get linear indices for the 4 neighbors in the 4D array
-         idx00 = sub2ind(size(W4D), I, J, s_low,  a_low);  % Low Scale, Low Angle
-         idx10 = sub2ind(size(W4D), I, J, s_high, a_low);  % High Scale, Low Angle
-         idx01 = sub2ind(size(W4D), I, J, s_low,  a_high); % Low Scale, High Angle
-         idx11 = sub2ind(size(W4D), I, J, s_high, a_high); % High Scale, High Angle
-
-         % Bilinear blend of complex coefficients
-         W_interp = (1-u).*(1-v).*W4D(idx00) + ... % Point (0,0)
-             u .*(1-v).*W4D(idx10) + ... % Point (1,0)
-             (1-u).* v  .*W4D(idx01) + ... % Point (0,1)
-             u .* v  .*W4D(idx11);       % Point (1,1)
-
-         if strcmpi(obj.phaseCorrOpts.method, 'temporal')
-             obj.phaseData.prev = obj.phaseData.curr;
-         end
-
-         obj.phaseData.curr = angle(W_interp .* conj(obj.phaseData.refComplexCoeffs));
+        delPhi = angle(W_interp .* conj(ctx.phaseData.refComplexCoeffs));
     end
 
-    function unwrapAndFlag(obj)
-    % Unwrap the current phase map, flag possible faults, resize to STACK.
-    %   Unwraps the part of phaseData.curr inside the unwrap margin, first
-    %   along dimension 1 and then along dimension 2. With unwrapMethod
-    %   "2D", the result is replaced by that of unwrap2D when its faults
-    %   are longer than procOpts.faultDetection.lengthFor2DPeriods; unwrap2D
-    %   unwraps from scratch and uses its input only to rank pixel
-    %   reliability. Faults that remain are recorded in
-    %   diagnostics.flaggedRegions. With unwrapMethod "none" the phase
-    %   stays wrapped and nothing is flagged. In every case the phase map
-    %   is then resized to the STACK frame with the margin set to NaN.
-        [rows, cols, mRow, mCol] = obj.interiorInds();
-        interior = obj.phaseData.curr(rows, cols);
+    function [phase, rects, details] = unwrapAndFlag(ctx, phase)
+    % Unwrap a phase map, repair and flag the faults of its residues, resize to STACK.
+    %   Works on the part of the COMP-frame phase map inside the unwrap
+    %   margin. Finds its residues and the residue boxes that hold them in
+    %   balanced groups. The phase is unwrapped along dimension 1 and then
+    %   along dimension 2. When there are residues, the boxes are first
+    %   filled so that the two 1-D passes meet no residue, and each box is
+    %   then unwrapped against its fill. If residues remain after the
+    %   filling, unwrap2D unwraps the whole interior instead. The boxes,
+    %   padded, are returned in rects as the frame's flagged regions
+    %   (flaggedRects). processFrames() records them in
+    %   diagnostics.flaggedRegions. With unwrapping off the phase stays
+    %   wrapped and nothing is flagged. In every case the phase map is then
+    %   resized to the STACK frame with the margin set to NaN.
+    %
+    %   details, used by testFaultDetection, holds the intermediate results
+    %   in the unwrap interior (COMP frame), and is [] with unwrapping off:
+    %     wrapped       - wrapped phase
+    %     phase         - unwrapped phase
+    %     charge        - residue charges
+    %     boxes         - residue boxes, [firstRow lastRow firstCol lastCol]
+    %     flagRects     - flagged regions, as regionprops bounding boxes
+    %     repair        - "none", "boxes" or "fillFailed" (residues left
+    %                     after the filling)
+        [rows, cols, mRow, mCol] = FtpSolver.interiorInds(ctx, size(phase));
+        wrapped = phase(rows, cols);
 
-        if obj.procOpts.unwrapMethod ~= "none"
-            interior = unwrap(interior, [], 1);
-            interior = unwrap(interior, [], 2);
-            faults = obj.detectPhaseFaults(interior);
-
-            if obj.procOpts.unwrapMethod == "2D" && FtpSolver.faultLength(faults) ...
-                    > obj.procOpts.faultDetection.lengthFor2DPeriods * obj.fringe.period
-                interior = unwrap2D(interior);
-                faults = obj.detectPhaseFaults(interior);
-            end
-
-            obj.recordFlaggedRegions(faults, mRow, mCol);
+        rects = [];
+        details = [];
+        if ~ctx.procOpts.unwrapping
+            phase = FtpSolver.resizeToStack(ctx, wrapped, mRow, mCol);
+            return
         end
 
-        obj.phaseData.curr = obj.resizeToStack(interior, mRow, mCol);
+        charge = FtpSolver.findResidues(wrapped);
+        boxes = FtpSolver.getResidueBoxes(charge);
+
+        repair = "none";
+        if isempty(boxes)
+            interior = FtpSolver.unwrapAlong(wrapped, 1);
+            interior = FtpSolver.unwrapAlong(interior, 2);
+        else
+            repair = "boxes";
+            interior = FtpSolver.unwrapAroundBoxes(wrapped, boxes);
+            if isempty(interior)
+                % residues are left after filling the boxes
+                repair = "fillFailed";
+                interior = unwrap2D(wrapped);
+            end
+        end
+
+        [rects, flagRects] = FtpSolver.flaggedRects(ctx, boxes, size(wrapped), mRow, mCol);
+        details = struct('wrapped', wrapped, 'phase', interior, 'charge', charge, ...
+            'boxes', boxes, 'flagRects', flagRects, 'repair', repair);
+
+        phase = FtpSolver.resizeToStack(ctx, interior, mRow, mCol);
     end
 
-    function [rows, cols, mRow, mCol] = interiorInds(obj)
+    function charge = findResidues(phase)
+    % Residues of a wrapped phase map.
+    %   phase must be wrapped, with every value between -pi and pi.
+    %   charge(i, j) is the number of turns the phase makes around the 2x2
+    %   square of pixels whose top-left pixel is (i, j). It is 0 where the
+    %   phase is consistent and +1 or -1 at a residue. The walk goes right,
+    %   down, left and up in image coordinates, and each step is the
+    %   wrapped difference between neighboring pixels.
+        step = diff(phase, 1, 2);       % from (i, j) to (i, j + 1)
+        turnsRight = int8(step >= pi) - int8(step <= -pi);
+        step = diff(phase, 1, 1);       % from (i, j) to (i + 1, j)
+        turnsDown = int8(step >= pi) - int8(step <= -pi);
+        charge = turnsRight(2:end, :) - turnsRight(1:end - 1, :) ...
+            + turnsDown(:, 1:end - 1) - turnsDown(:, 2:end);
+    end
+
+    function boxes = getResidueBoxes(charge)
+    % Boxes that hold the residues of a phase map in balanced groups.
+    %   Links every residue either to a residue of opposite charge or to
+    %   the nearest edge of the map, choosing the set of links whose total
+    %   length is smallest (a minimum-cost matching, solved by matchpairs).
+    %   Each pair of residues spans a box, and a residue linked to an edge
+    %   spans a box that reaches that edge. The boxes are padded by nPad
+    %   pixels on every side, and boxes less than nPad pixels apart are
+    %   merged, so the ring of pixels just outside each box, from which
+    %   fillBox fills it, lies outside every other box. A merged box holds
+    %   whole pairs only, so its residues cancel unless it touches the
+    %   edge. Each row of boxes is [firstRow lastRow firstCol lastCol] in
+    %   pixels of the phase map, which has one row and one column more than
+    %   charge. Empty (0 x 4) when there are no residues.
+
+        nPad = 2;   % pixels added on every side of a box
+        boxes = zeros(0, 4);
+        ny = size(charge, 1) + 1;     % size of the phase map
+        nx = size(charge, 2) + 1;
+
+        idx = find(charge);
+        [row, col] = ind2sub(size(charge), idx);
+        isP = charge(idx) > 0;
+        rowP = row(isP);
+        colP = col(isP);
+        rowN = row(~isP);
+        colN = col(~isP);
+        nP = numel(rowP);
+        nN = numel(rowN);
+        if nP + nN == 0
+            return
+        end
+
+        % distance from each residue to its nearest edge, and which edge
+        % (1 top, 2 bottom, 3 left, 4 right). The residue at (r, c)
+        % covers rows r to r + 1 and columns c to c + 1.
+        [edgeDistP, sideP] = min([rowP - 1, ny - rowP - 1, colP - 1, nx - colP - 1], [], 2);
+        [edgeDistN, sideN] = min([rowN - 1, ny - rowN - 1, colN - 1, nx - colN - 1], [], 2);
+
+        % Cost of every link. Rows are the +1 residues followed by one
+        % stand-in for the edge per -1 residue.
+        % columns are the -1 residues followed by one stand-in for the edge
+        % per +1 residue.
+        %   +1 row p,   -1 column n:          length of the pair p-n
+        %   +1 row p,   edge column of p:     distance of p to its edge
+        %   edge row of n, -1 column n:       distance of n to its edge
+        %   edge row,   edge column:          0 (two unused stand-ins)
+        % Every other entry is a forbidden link, priced above the cost of
+        % linking every residue to its edge so the matching never uses it.
+        forbidden = 1 + sum(edgeDistP) + sum(edgeDistN);
+        cost = forbidden*ones(nP + nN, nN + nP);
+        cost(1:nP, 1:nN) = hypot(rowP - rowN.', colP - colN.');
+        cost(sub2ind(size(cost), (1:nP).', nN + (1:nP).')) = edgeDistP;
+        cost(sub2ind(size(cost), nP + (1:nN).', (1:nN).')) = edgeDistN;
+        cost(nP + 1:end, nN + 1:end) = 0;
+        links = matchpairs(cost, forbidden*(nP + nN));
+
+        for k = 1:size(links, 1)
+            i = links(k, 1);
+            j = links(k, 2);
+            if i <= nP && j <= nN
+                box = [min(rowP(i), rowN(j)), max(rowP(i), rowN(j)) + 1, ...
+                    min(colP(i), colN(j)), max(colP(i), colN(j)) + 1];
+            elseif i <= nP
+                box = FtpSolver.edgeBox(rowP(i), colP(i), sideP(i), ny, nx);
+            elseif j <= nN
+                box = FtpSolver.edgeBox(rowN(j), colN(j), sideN(j), ny, nx);
+            else
+                continue    % two unused stand-ins for the edge
+            end
+            boxes(end + 1, :) = box; %#ok<AGROW>
+        end
+
+        boxes = [max(1, boxes(:, 1) - nPad), min(ny, boxes(:, 2) + nPad), ...
+            max(1, boxes(:, 3) - nPad), min(nx, boxes(:, 4) + nPad)];
+        boxes = FtpSolver.mergeBoxes(boxes, nPad, [ny nx]);
+    end
+
+    function box = edgeBox(r, c, side, ny, nx)
+    % Box from the residue at (r, c) to the edge of the map on the given side.
+    %   side is 1 top, 2 bottom, 3 left or 4 right. The map has ny rows and
+    %   nx columns, and box is [firstRow lastRow firstCol lastCol].
+        box = [r, r + 1, c, c + 1];
+        switch side
+            case 1
+                box(1) = 1;
+            case 2
+                box(2) = ny;
+            case 3
+                box(3) = 1;
+            case 4
+                box(4) = nx;
+        end
+    end
+
+    function boxes = mergeBoxes(boxes, gap, arraySize)
+    % Merge boxes that overlap or lie less than gap pixels apart.
+    %   Each box is grown by half the gap and clipped to the array. Grown
+    %   boxes that overlap or touch, side by side or corner to corner, are
+    %   joined into their common bounding box, with the growth taken off
+    %   again except on sides that reached the edge of the array. This
+    %   repeats until no two grown boxes touch, since a joined box can
+    %   reach boxes that neither of its parts reached. A side that comes
+    %   within half the gap of the edge of the array is extended to the
+    %   edge. Boxes are rows of [firstRow lastRow firstCol lastCol].
+        grow = ceil(gap/2);
+        while true
+            grown = [max(1, boxes(:, 1) - grow), min(arraySize(1), boxes(:, 2) + grow), ...
+                max(1, boxes(:, 3) - grow), min(arraySize(2), boxes(:, 4) + grow)];
+
+            % two grown boxes touch when their row ranges and their column
+            % ranges both overlap or are adjacent
+            touch = grown(:, 1) <= grown(:, 2).' + 1 & grown(:, 1).' <= grown(:, 2) + 1 ...
+                & grown(:, 3) <= grown(:, 4).' + 1 & grown(:, 3).' <= grown(:, 4) + 1;
+            group = conncomp(graph(touch, 'omitselfloops'));
+            nGroups = max(group);
+
+            merged = [accumarray(group(:), grown(:, 1), [], @min), ...
+                accumarray(group(:), grown(:, 2), [], @max), ...
+                accumarray(group(:), grown(:, 3), [], @min), ...
+                accumarray(group(:), grown(:, 4), [], @max)];
+
+            % take the growth off again, except on sides that reached the edge
+            merged(:, 1) = merged(:, 1) + grow*(merged(:, 1) > 1);
+            merged(:, 2) = merged(:, 2) - grow*(merged(:, 2) < arraySize(1));
+            merged(:, 3) = merged(:, 3) + grow*(merged(:, 3) > 1);
+            merged(:, 4) = merged(:, 4) - grow*(merged(:, 4) < arraySize(2));
+
+            done = nGroups == size(boxes, 1);
+            boxes = merged;
+            if done
+                break
+            end
+        end
+    end
+
+    function phase = unwrapAroundBoxes(wrapped, boxes)
+    % Unwrap a wrapped phase map whose residues all lie in boxes.
+    %   Fills every box with a smooth stand-in, checks that the filled map
+    %   has no residues, and unwraps it along dimension 1 and then
+    %   dimension 2. Inside each box the unwrapped fill then serves as the
+    %   reference: every pixel takes its wrapped phase plus the multiples
+    %   of 2*pi that brings it closest to the fill. Next to the edge of the
+    %   box the fill matches the pixels around it, so the box joins its
+    %   surroundings without a fault. phase is empty when residues remain
+    %   after the fills.
+        phase = [];
+        filled = wrapped;
+        for k = 1:size(boxes, 1)
+            filled = FtpSolver.fillBox(filled, boxes(k, :));
+        end
+        % check filled pixels for residues
+        [ny, nx] = size(filled);
+        for k = 1:size(boxes, 1)
+            rows = max(1, boxes(k, 1) - 1):min(ny, boxes(k, 2) + 1);
+            cols = max(1, boxes(k, 3) - 1):min(nx, boxes(k, 4) + 1);
+            window = filled(rows, cols);
+            window = window - 2*pi*round(window/(2*pi));    % findResidues needs wrapped values
+            if any(FtpSolver.findResidues(window), 'all')
+                return
+            end
+        end
+        phase = FtpSolver.unwrapAlong(filled, 1);
+        phase = FtpSolver.unwrapAlong(phase, 2);
+
+        for k = 1:size(boxes, 1)
+            rows = boxes(k, 1):boxes(k, 2);
+            cols = boxes(k, 3):boxes(k, 4);
+            reference = phase(rows, cols);
+            original = wrapped(rows, cols);
+            phase(rows, cols) = original + 2*pi*round((reference - original)/(2*pi));
+        end
+    end
+
+    function phase = fillBox(phase, box)
+    % Fill a box of a wrapped phase map smoothly from the pixels around it.
+    %   box is [firstRow lastRow firstCol lastCol]. The ring of pixels just
+    %   outside the box is first unwrapped once around the box. The box is
+    %   then filled by transfinite interpolation of the unwrapped ring.
+    %   Where the box touches the edge of the map the ring is cut. Each
+    %   remaining piece is unwrapped on its own and shifted by integer
+    %   multiples of 2*pi to lie closest to the first, and a side without a
+    %   ring takes the opposite side across the box.
+        [ny, nx] = size(phase);
+        winRows = max(1, box(1) - 1):min(ny, box(2) + 1);
+        winCols = max(1, box(3) - 1):min(nx, box(4) + 1);
+        win = phase(winRows, winCols);        % the box and the ring around it
+        [my, mx] = size(win);
+
+        % the box and the lines around it in window coordinates
+        rows = box(1) - winRows(1) + 1:box(2) - winRows(1) + 1;
+        cols = box(3) - winCols(1) + 1:box(4) - winCols(1) + 1;
+        above = rows(1) - 1;
+        below = rows(end) + 1;
+        left = cols(1) - 1;
+        right = cols(end) + 1;
+
+        % the ring in order around the box: the row above from left to
+        % right, the column right downwards, the row below from right to
+        % left, the column left upwards
+        ringRows = [repmat(above, 1, numel(cols) + 2), rows, ...
+                    repmat(below, 1, numel(cols) + 2), flip(rows)];
+        ringCols = [left:right, repmat(right, 1, numel(rows)), ...
+                    right:-1:left, repmat(left, 1, numel(rows))];
+        inside = ringRows >= 1 & ringRows <= my & ringCols >= 1 & ringCols <= mx;
+
+        % start the walk at a gap, so each piece of the ring is one run of
+        % consecutive entries
+        if ~all(inside)
+            first = find(~inside, 1);
+            ringRows = circshift(ringRows, 1 - first);
+            ringCols = circshift(ringCols, 1 - first);
+            inside = circshift(inside, 1 - first);
+        end
+
+        runStarts = find(inside & ~[false, inside(1:end - 1)]);
+        runEnds = find(inside & ~[inside(2:end), false]);
+        for k = 1:numel(runStarts)
+            run = runStarts(k):runEnds(k);
+            idx = sub2ind([my mx], ringRows(run), ringCols(run));
+            values = unwrap(win(idx));
+            if k == 1
+                reference = mean(values);
+            else
+                values = values + 2*pi*round((reference - mean(values))/(2*pi));
+            end
+            win(idx) = values;
+        end
+
+        hasAbove = above >= 1;
+        hasBelow = below <= my;
+        hasLeft = left >= 1;
+        hasRight = right <= mx;
+        u = (1:numel(rows)).' / (numel(rows) + 1);   % 0 on the row above, 1 on the row below
+        v = (1:numel(cols)) / (numel(cols) + 1);     % 0 on the column left, 1 on the column right
+
+        % the lines around the box, and the corners at the ends of the rows
+        [lineAbove, lineBelow, lineLeft, lineRight, cornersAbove, cornersBelow] = deal([]);
+        if hasAbove
+            lineAbove = win(above, cols);
+            cornersAbove = FtpSolver.blend(win(above, max(left, 1)), ...
+                win(above, min(right, mx)), v, hasLeft, hasRight);
+        end
+        if hasBelow
+            lineBelow = win(below, cols);
+            cornersBelow = FtpSolver.blend(win(below, max(left, 1)), ...
+                win(below, min(right, mx)), v, hasLeft, hasRight);
+        end
+        if hasLeft
+            lineLeft = win(rows, left);
+        end
+        if hasRight
+            lineRight = win(rows, right);
+        end
+
+        fill = FtpSolver.blend(lineAbove, lineBelow, u, hasAbove, hasBelow) ...
+             + FtpSolver.blend(lineLeft, lineRight, v, hasLeft, hasRight) ...
+             - FtpSolver.blend(cornersAbove, cornersBelow, u, hasAbove, hasBelow);
+        phase(box(1):box(2), box(3):box(4)) = fill + zeros(numel(rows), numel(cols));
+    end
+
+    function out = blend(a, b, t, hasA, hasB)
+    % Linear interpolation from a (t = 0) to b (t = 1).
+    %   With only one of a and b present it is carried across unchanged,
+    %   and with neither the result is 0.
+        if hasA && hasB
+            out = (1 - t).*a + t.*b;
+        elseif hasA
+            out = a;
+        elseif hasB
+            out = b;
+        else
+            out = 0;
+        end
+    end
+
+    function [rows, cols, mRow, mCol] = interiorInds(ctx, phaseSize)
     % Rows and columns of the COMP-frame phase map inside the unwrap margin.
-    %   mRow and mCol are the margins applied along dimensions 1 and 2. A
-    %   dimension too short to hold the margin on both sides (1-D data)
-    %   gets none.
-        [ny, nx] = size(obj.phaseData.curr);
-        margin = obj.procOpts.unwrapMargin;      % [mX mY], COMP
+    %   phaseSize is the size of the phase array. mRow and mCol are the
+    %   margins applied along dimensions 1 and 2. A dimension too short to
+    %   hold the margin on both sides (1-D data) gets none.
+        ny = phaseSize(1);
+        nx = phaseSize(2);
+        margin = ctx.procOpts.unwrapMargin;      % [mX mY], COMP
         mRow = margin(2) * (ny > 2*margin(2));
         mCol = margin(1) * (nx > 2*margin(1));
         rows = mRow + 1:ny - mRow;
         cols = mCol + 1:nx - mCol;
     end
 
-    function faults = detectPhaseFaults(obj, phase)
-    % Mask of pixels where the phase gradient jumps as at a 2*pi fault.
-    %   Compares the gradient magnitude with a median-filtered copy of
-    %   itself and marks the pixels whose difference exceeds
-    %   faultDetection.residualFactor times the median difference. The
-    %   median window spans faultDetection.medianWindowPeriods fringe
-    %   periods. It is odd, so the filter is centered, and at least 5 pixels
-    %   wide, so that a fault line two pixels wide cannot fill half of it.
-        settings = obj.procOpts.faultDetection;
-        window = obj.periodsToPixels(settings.medianWindowPeriods, 5);
-        window = 2*floor(window/2) + 1;
-        gradMag = imgradient(phase);
-        residual = abs(gradMag - movmedian(movmedian(gradMag, window, 1), window, 2));
-        faults = residual > settings.residualFactor * median(residual, 'all');
-    end
+    function [rects, interiorRects] = flaggedRects(ctx, boxes, interiorSize, mRow, mCol)
+    % Flagged regions of a frame: its residue boxes, padded, in the OUTPUT frame.
+    %   Pads each residue box by faultDetection.flagPaddingPeriods, merges
+    %   the padded boxes that overlap, and converts the bounding box of
+    %   each merged region from the unwrap interior (COMP frame) to pixel
+    %   coordinates of the result arrays (OUTPUT frame), clipped to them.
+    %   Boxes that do not survive the clipping are dropped. interiorRects
+    %   are the same regions in the unwrap interior, before the conversion.
+    %   Both outputs are empty for a frame without residues.
+        rects = [];
+        interiorRects = [];
+        if isempty(boxes)
+            return
+        end
 
-    function recordFlaggedRegions(obj, faults, mRow, mCol)
-    % Record bounding boxes of phase faults in diagnostics.flaggedRegions.
-    %   Nothing is recorded when the faults are no longer than
-    %   faultDetection.lengthToFlagPeriods. Otherwise the faults are
-    %   padded by faultDetection.dilationPeriods, faults close to
-    %   each other are merged (closing with radius faultDetection.closePeriods),
-    %   and the bounding box of each merged region is converted from the
-    %   unwrap interior (COMP frame) to pixel coordinates of the result
-    %   arrays (OUTPUT frame) and clipped to them. The current frame is
-    %   recorded only if a box survives the clipping.
-        settings = obj.procOpts.faultDetection;
-        if FtpSolver.faultLength(faults) <= settings.lengthToFlagPeriods * obj.fringe.period
-            return
+        pad = FtpSolver.periodsToPixels(ctx, ctx.procOpts.faultDetection.flagPaddingPeriods, 0);
+        regionMask = false(interiorSize);
+        for k = 1:size(boxes, 1)
+            regionMask(max(1, boxes(k, 1) - pad):min(interiorSize(1), boxes(k, 2) + pad), ...
+                max(1, boxes(k, 3) - pad):min(interiorSize(2), boxes(k, 4) + pad)) = true;
         end
-        faults = imdilate(faults, strel("disk", obj.periodsToPixels(settings.dilationPeriods, 0)));
-        faults = imclose(faults, strel("disk", obj.periodsToPixels(settings.closePeriods, 0)));
-        regions = regionprops(faults, 'BoundingBox');
+        regions = regionprops(regionMask, 'BoundingBox');
         rects = cat(1, regions.BoundingBox);
-        if isempty(rects)
-            return
-        end
+        interiorRects = rects;
 
         % unwrap interior (COMP) to OUTPUT frame
-        rf_o = obj.procOpts.resizeFactorOutput;
-        outputRect = round(obj.procOpts.outputRect);
+        rf_o = ctx.procOpts.resizeFactorOutput;
+        outputRect = round(ctx.procOpts.outputRect);
         rects(:, 1:2) = FtpSolver.rescaleCoord(rects(:, 1:2) + [mCol, mRow], rf_o) ...
-                        - outputRect(1:2) + 1;
+            - outputRect(1:2) + 1;
         rects(:, 3:4) = rects(:, 3:4) * rf_o;
 
         % clip to the result arrays, whose far edge lies half a pixel beyond
@@ -2521,20 +3577,15 @@ methods (Access = private)
         rects(:, 1:2) = max(0.5, rects(:, 1:2));
         rects(:, 3:4) = bottomRight - rects(:, 1:2);
         rects(any(rects(:, 3:4) <= 0, 2), :) = [];
-
-        if ~isempty(rects)
-            obj.diagnostics.flaggedRegions(end + 1) = struct( ...
-                'timestep', obj.loopState.timestep, 'rects', rects);
-        end
     end
 
-    function phase = resizeToStack(obj, interior, mRow, mCol)
+    function phase = resizeToStack(ctx, interior, mRow, mCol)
     % Resize the unwrap interior to the STACK frame, with the margin NaN.
     %   The margin is first filled with the nearest interior values, so the
     %   resize blends only interior phase into the pixels at the interior
     %   edge. Resized pixels whose centers lie in the margin are then set
     %   to NaN.
-        rf_o = obj.procOpts.resizeFactorOutput;
+        rf_o = ctx.procOpts.resizeFactorOutput;
         phase = padarray(interior, [mRow, mCol], 'replicate');
         [ny, nx] = size(phase);
         phase = FtpSolver.shrinkArr(phase, rf_o, 'bilinear', Antialiasing=false);
@@ -2547,46 +3598,24 @@ methods (Access = private)
         phase(:, colCenters < mCol + 0.5 | colCenters > nx - mCol + 0.5) = NaN;
     end
 
-    function n = periodsToPixels(obj, nPeriods, minPixels)
+    function n = periodsToPixels(ctx, nPeriods, minPixels)
     % Whole number of COMP-frame pixels spanning nPeriods fringe periods.
         if nargin < 3
             minPixels = 1;
         end
-        n = max(minPixels, round(nPeriods * obj.fringe.period));
+        n = max(minPixels, round(nPeriods * ctx.fringe.period));
     end
 
-    function correctPhase(obj)
-    % Remove 2*pi ambiguities from the current phase map.
-    %   Frames where the estimate is unreliable are listed in
-    %   diagnostics.phaseCorrectionFailures and left uncorrected.
+    function samples = temporalSamples(ctx, phase)
+    % Phase at the sample points of the temporal phase correction.
+    %   Returns the STACK-frame phase at phaseCorrOpts.numSamples points
+    %   spread along the diagonal of the unwrap interior. Comparing them
+    %   between consecutive frames gives the 2*pi correction (see
+    %   temporalJumpCount).
+        numSamples = ctx.phaseCorrOpts.numSamples;
+        [Ny, Nx] = size(phase);
 
-        switch obj.phaseCorrOpts.method
-            case "temporal"
-                nJumps = obj.temporalJumpCount();
-            case "spatial"
-                nJumps = obj.spatialJumpCount();
-            otherwise
-                return
-        end
-        obj.phaseData.curr = obj.phaseData.curr + 2*pi*nJumps;
-    end
-
-    function nJumps = temporalJumpCount(obj)
-    % Calculates the 2*pi jumps necessary to correct this frame's phase using the previous frame.
-    %   Counts the whole 2*pi jumps between this frame and the previous one
-    %   at phaseCorrOpts.numSamples interior points. Returns zero and records
-    %   the frame in diagnostics.phaseCorrectionFailures if no jump count
-    %   is shared by more than half the points. The first frame has no
-    %   predecessor and sets the reference for the rest of the run.
-
-        nJumps = 0;
-        if obj.loopState.isFirstTimestep
-            return
-        end
-        numSamples = obj.phaseCorrOpts.numSamples;
-        [Ny, Nx] = size(obj.phaseData.curr);
-
-        margin = ceil(obj.procOpts.unwrapMargin * obj.procOpts.resizeFactorOutput);
+        margin = ceil(ctx.procOpts.unwrapMargin * ctx.procOpts.resizeFactorOutput);
         % no margin along a dimension too short to have one (1-D data)
         margin(2) = margin(2) * (Ny > 2*margin(2));
         margin(1) = margin(1) * (Nx > 2*margin(1));
@@ -2594,54 +3623,73 @@ methods (Access = private)
         rows = floor(linspace(1 + margin(2), Ny - margin(2), numSamples + 2));
         cols = floor(linspace(1 + margin(1), Nx - margin(1), numSamples + 2));
         idx = sub2ind([Ny, Nx], rows(2:end - 1), cols(2:end - 1));
-        candidates = round((obj.phaseData.prev(idx) - obj.phaseData.curr(idx)) / (2*pi));
+        samples = phase(idx);
+    end
+
+    function [nJumps, failed, candidates] = temporalJumpCount(prevSamples, samples, numSamples)
+    % Calculates the 2*pi jumps necessary to correct a frame's phase using the previous frame.
+    %   prevSamples and samples are the outputs of temporalSamples() for
+    %   the previous frame, after its own correction, and for this frame.
+    %   Counts the whole 2*pi jumps between the two at every sample point
+    %   and returns the count shared by more than half the points. If
+    %   there is none, failed is true, nJumps is zero and candidates holds
+    %   the count of every point. The first frame has no predecessor
+    %   (prevSamples empty) and sets the reference for the rest of the run.
+
+        nJumps = 0;
+        failed = false;
+        candidates = [];
+        if isempty(prevSamples)
+            return
+        end
+        candidates = round((prevSamples - samples) / (2*pi));
         [nJumps, frequency] = mode(candidates);
         if frequency <= numSamples/2
-            obj.recordPhaseCorrectionFailure(candidates);
+            failed = true;
             nJumps = 0;
         end
     end
 
-    function nJumps = spatialJumpCount(obj)
-    % Calculates the 2*pi jumps necessary to correct this frame's phase using the tracked fringe peak.
+    function [nJumps, failed, candidates] = spatialJumpCount(ctx, phase, currPeakLocs)
+    % Calculates the 2*pi jumps necessary to correct a frame's phase using the tracked fringe peak.
     %   On each correction line, the shift of the tracked peak from its
     %   reference position gives the true phase difference at the peak's
     %   current position. Comparing it with the demodulated phase there
     %   gives a whole number of 2*pi jumps for that line. This function
     %   returns the count that more than half the lines agree on. If no
     %   line gives a usable count, or fewer than a majority of the lines
-    %   agree on the jump, the frame is recorded in
-    %   diagnostics.phaseCorrectionFailures and the function returns zero.
-    %   The recorded candidates hold one count per correction line and show
-    %   NaN where the line could not be used.
+    %   agree on the jump, failed is true and nJumps is zero.
+    %   processFrames() then records the frame in
+    %   diagnostics.phaseCorrectionFailures. candidates holds one count
+    %   per correction line and shows NaN where the line could not be
+    %   used.
 
         nJumps = 0;
-        lineInds = obj.phaseCorrOpts.lineInds(:);
+        failed = true;
+        lineInds = ctx.phaseCorrOpts.lineInds(:);
         candidates = nan(1, numel(lineInds));
 
-        currPeakLocs   = obj.phaseCorrOpts.currPeakLocs;
-        refPeakLocs    = obj.phaseCorrOpts.refPeakLocs;
-        localPeriod = obj.phaseCorrOpts.localPeriod;
+        refPeakLocs = ctx.phaseCorrOpts.refPeakLocs;
+        localPeriod = ctx.phaseCorrOpts.localPeriod;
 
         % lines on which the tracked peak was found in both images
         lines = find(~isnan(currPeakLocs) & ~isnan(refPeakLocs) & ~isnan(localPeriod));
         if isempty(lines)
-            obj.recordPhaseCorrectionFailure(candidates);
             return
         end
 
         % position of each peak in the phase map (STACK frame)
-        switch upper(obj.fringe.normalAxis)
+        switch upper(ctx.fringe.normalAxis)
             case "X"
-                rowCol = obj.RAW2STACK([lineInds(lines), currPeakLocs(lines).']);
+                rowCol = FtpSolver.RAW2STACK(ctx, [lineInds(lines), currPeakLocs(lines).']);
             case "Y"
-                rowCol = obj.RAW2STACK([currPeakLocs(lines).', lineInds(lines)]);
+                rowCol = FtpSolver.RAW2STACK(ctx, [currPeakLocs(lines).', lineInds(lines)]);
             otherwise
                 error("Pattern normal axis not defined.")
         end
 
         % keep the peaks that fall inside the phase map
-        [Ny, Nx] = size(obj.phaseData.curr);
+        [Ny, Nx] = size(phase);
         inside = rowCol(:, 1) >= 1 & rowCol(:, 1) <= Ny & ...
                  rowCol(:, 2) >= 1 & rowCol(:, 2) <= Nx;
         lines  = lines(inside);
@@ -2649,53 +3697,70 @@ methods (Access = private)
 
         % jumps per line: true phase from the peak shift minus measured phase
         truePhase = 2*pi * (refPeakLocs(lines) - currPeakLocs(lines)) ./ localPeriod(lines);
-        measuredPhase = obj.phaseData.curr(sub2ind([Ny, Nx], rowCol(:, 1), rowCol(:, 2)));
+        measuredPhase = phase(sub2ind([Ny, Nx], rowCol(:, 1), rowCol(:, 2)));
         candidates(lines) = round((truePhase(:) - measuredPhase(:)) / (2*pi));
 
         counts = candidates(~isnan(candidates));
         if isempty(counts)
-            obj.recordPhaseCorrectionFailure(candidates);
             return
         end
         [nJumps, frequency] = mode(counts);
         if frequency <= numel(lineInds)/2
-            obj.recordPhaseCorrectionFailure(candidates);
             nJumps = 0;
+            return
         end
+        failed = false;
     end
 
-    function recordPhaseCorrectionFailure(obj, candidates)
-    % Add the current frame to diagnostics.phaseCorrectionFailures.
-        obj.diagnostics.phaseCorrectionFailures(end + 1) = struct( ...
-            'timestep', obj.loopState.timestep, 'candidates', candidates);
+    function output = RAW2STACK(ctx, input)
+    % Convert (row, col) values from RAW to STACK frame.
+        rf = ctx.procOpts.resizeFactor;
+        rf_o = ctx.procOpts.resizeFactorOutput;
+        compRect = ctx.procOpts.compRect;
+
+        rows = input(:,1);
+        cols = input(:,2);
+
+        % RAW to SCALED
+        rowsScaled = FtpSolver.rescaleCoord(rows, rf);
+        colsScaled = FtpSolver.rescaleCoord(cols, rf);
+
+        % SCALED to COMP
+        rowsCrop = rowsScaled - compRect(2) + 1;
+        colsCrop = colsScaled - compRect(1) + 1;
+
+        % COMP to STACK
+        rowsStack = FtpSolver.rescaleCoord(rowsCrop, rf_o);
+        colsStack = FtpSolver.rescaleCoord(colsCrop, rf_o);
+
+        output = round([rowsStack, colsStack]);
     end
 
-    function calculateElevation(obj)
+    function elev = calculateElevation(ctx, phase)
     % Calculates the surface elevation based on the selected model.
-        if ~obj.outputConfig.elevStorage || strcmpi(obj.elevModel.type, 'none')
+    %   Returns [] when elevation is not stored.
+        elev = [];
+        if ~ctx.outputConfig.elevStorage || strcmpi(ctx.elevModel.type, 'none')
             return
         end
 
-        if strcmpi(obj.elevModel.type, 'takeda')
-            period = obj.fringe.period;
-            pixelPitch = obj.worldCoords.scaling.mmPerPixel;
+        if strcmpi(ctx.elevModel.type, 'takeda')
+            period = ctx.fringe.period;
+            pixelPitch = ctx.worldCoords.scaling.mmPerPixel;
 
-            obj.elevData.curr = ...
-                FtpSolver.evalTakedaElev(obj.phaseData.curr, obj.elevModel.L, ...
-                                        obj.elevModel.d, (period*pixelPitch)^-1);
-        elseif strcmpi(obj.elevModel.type, 'polynomial')
-            obj.elevData.curr = ...
-                FtpSolver.evalPolyElev(obj.phaseData.curr, ...
-                                       obj.elevModel.poly.coeffMat);
+            elev = FtpSolver.evalTakedaElev(phase, ctx.elevModel.L, ...
+                                           ctx.elevModel.d, (period*pixelPitch)^-1);
+        elseif strcmpi(ctx.elevModel.type, 'polynomial')
+            elev = FtpSolver.evalPolyElev(phase, ctx.elevModel.poly.coeffMat);
         end
 
-        if obj.procOpts.parallaxCorrection
-            obj.correctParallax()
+        if ctx.procOpts.parallaxCorrection
+            elev = FtpSolver.correctParallax(ctx, elev);
         end
     end
 
-    function correctParallax(obj)
-    % Resample elevData.curr onto the nominal world grid.
+    function elev = correctParallax(ctx, elev)
+    % Resample an elevation map onto the nominal world grid.
     %   A pinhole camera sees each surface point along a slanted ray, so
     %   the pixel nominally associated with world position (x, y) actually
     %   samples the surface at a laterally shifted position whenever the
@@ -2704,21 +3769,12 @@ methods (Access = private)
     %   sample positions using fixed point iteration. Requires a pinhole
     %   calibration.
 
-        if ~isfield(obj.cameraCalib, 'intrinsics')
+        if ~isfield(ctx.cameraCalib, 'intrinsics')
             return
         end
 
-        % The unwrap margin is NaN after unwrapAndFlag and is left out of
-        % the resampling together with any other invalid pixels. Without
-        % unwrapping it is not masked and enters the resampling.
-        if strcmpi(obj.procOpts.unwrapMethod, 'none') && obj.loopState.isFirstTimestep
-            warning("FtpSolver:parallaxCorrectionWithoutUnwrap", ...
-                "Parallax error correction is on but unwrapping is disabled. " + ...
-                "The unwrap margin is not masked and is included in the resampling.")
-        end
-
-        if min(size(obj.imgData.ref)) < 2
-            obj.correctParallax1D();
+        if min(ctx.refSize) < 2
+            elev = FtpSolver.correctParallax1D(ctx, elev);
             return
         end
 
@@ -2727,8 +3783,7 @@ methods (Access = private)
         activeFrac = 0.02;  % share of moving nodes below which only those are iterated
         edgeTol    = 0.05;  % grid pixels, applied to pixels on the edges
 
-        elev = obj.elevData.curr;
-        geom = obj.worldCoords.mesh.parallax;
+        geom = ctx.worldCoords.mesh.parallax;
         [ny, nx] = size(elev);
         valid = isfinite(elev);
         if ~any(valid, 'all')
@@ -2794,28 +3849,27 @@ methods (Access = private)
         c = c + (round(c) - c) .* (abs(round(c) - c) < edgeTol);
         elevOut(retry) = elevInterp(r, c);
 
-        obj.elevData.curr = elevOut;
+        elev = elevOut;
     end
 
-    function correctParallax1D(obj)
+    function elev = correctParallax1D(ctx, elev)
     % Parallax error correction of 1-D data (see correctParallax).
     %   Computes the true position of every sample from its camera ray and
     %   interpolates the elevations back onto the nominal mesh.
 
-        elev = obj.elevData.curr;
-        u    = obj.worldCoords.mesh.xPixel;
-        v    = obj.worldCoords.mesh.yPixel;
+        u    = ctx.worldCoords.mesh.xPixel;
+        v    = ctx.worldCoords.mesh.yPixel;
 
         % Back-project every pixel to a world-frame camera ray
-        K_inv = inv(obj.cameraCalib.intrinsics.K);
-        R     = obj.cameraCalib.extrinsics.R;
-        t     = obj.cameraCalib.extrinsics.Translation';
+        K_inv = inv(ctx.cameraCalib.intrinsics.K);
+        R     = ctx.cameraCalib.extrinsics.R;
+        t     = ctx.cameraCalib.extrinsics.Translation';
 
         pix   = [u(:), v(:), ones(numel(u), 1)]';   % 3 x N homogeneous pixels
         RKuv  = R' * (K_inv * pix);                 % 3 x N ray directions
         rinvT = R' * t;                             % camera-position term
 
-        % elevData is positive when the surface is raised above the
+        % The elevation is positive when the surface is raised above the
         % reference plane. If the world z-axis points away from the camera,
         % a raised surface has negative world z. Multiplying by
         % -sign(rinvT(3)), which is +1 when z points towards the camera,
@@ -2832,226 +3886,13 @@ methods (Access = private)
         ok = isfinite(X_corr) & isfinite(Y_corr) & isfinite(elev(:)');
 
         elev = elev(:);
-        if strcmpi(obj.fringe.normalAxis, 'X')
-            obj.elevData.curr = interp1(X_corr(ok), elev(ok), ...
-                                        obj.worldCoords.mesh.x, 'linear');
+        if strcmpi(ctx.fringe.normalAxis, 'X')
+            elev = interp1(X_corr(ok), elev(ok), ...
+                           ctx.worldCoords.mesh.x, 'linear');
         else
-            obj.elevData.curr = interp1(Y_corr(ok), elev(ok), ...
-                                        obj.worldCoords.mesh.y, 'linear');
+            elev = interp1(Y_corr(ok), elev(ok), ...
+                           ctx.worldCoords.mesh.y, 'linear');
         end
-    end
-
-    function storeData(obj)
-    % Store current elevation, phase or image to corresponding stack.
-        if obj.outputConfig.phaseStorage
-            if obj.loopState.discardFrame
-                obj.phaseData.stack(:,:,obj.loopState.stackInd) = nan;
-            else
-                obj.phaseData.stack(:,:,obj.loopState.stackInd) = obj.phaseData.curr;
-            end
-        end
-
-        if obj.outputConfig.elevStorage
-            if obj.loopState.discardFrame
-                obj.elevData.stack(:,:,obj.loopState.stackInd) = nan;
-            else
-                obj.elevData.stack(:,:,obj.loopState.stackInd) = obj.elevData.curr;
-            end
-        end
-
-        if obj.outputConfig.imageStorage
-            obj.imgData.stack(:,:,obj.loopState.stackInd) = obj.imgData.curr;
-        end
-    end
-
-    function reportProgress(obj)
-        if ~obj.outputConfig.reportProgressEnabled
-            return
-        end
-        textstring = sprintf('Processing image %5d...', obj.loopState.timestep);
-        if obj.loopState.timestep > obj.procOpts.solveRange(1)
-            textstringOld = sprintf('Processing image %5d...', obj.loopState.timestep - 1);
-            fprintf(repmat('\b', 1, numel(textstringOld)))
-            fprintf(textstring)
-        else
-            % first timestep
-            fprintf(textstring)
-        end
-    end
-
-    function flushBuffer(obj)
-    % Write the buffer held in memory to the result files.
-    %   Writes the output subarray of each stored stack into its result
-    %   file at the buffer's frame offset, then reallocates the stacks for
-    %   the next buffer unless this was the last one.
-
-        solveRange = obj.procOpts.solveRange;
-        bufferIndex = obj.loopState.bufferIndex;
-        bufferLength = obj.outputConfig.bufferLength;
-        nTimesteps = diff(solveRange) + 1;
-        nBuffers = ceil(nTimesteps / bufferLength);
-        firstFrame = (bufferIndex - 1)*bufferLength + 1;     % frame index in the file
-
-        if obj.outputConfig.elevStorage
-            nInBuffer = size(obj.elevData.stack, 3);
-        else
-            nInBuffer = size(obj.phaseData.stack, 3);
-        end
-
-        for quantity = obj.storedQuantities()
-            frames = obj.outputSubarray(quantity, solveRange(1), ...
-                solveRange(1) + nInBuffer - 1);
-            obj.writeFrames(quantity, frames, firstFrame);
-        end
-
-        if bufferIndex == nBuffers
-            return
-        end
-
-        % the last buffer holds whatever timesteps remain
-        if bufferIndex == nBuffers - 1
-            nextBufferLength = nTimesteps - bufferIndex*bufferLength;
-        else
-            nextBufferLength = bufferLength;
-        end
-        obj.allocateStacks(nextBufferLength)
-    end
-
-    function refreshAutoPeak(obj)
-    % Fill an empty phaseCorrOpts.trackedPeakInd with the automatic choice, if one exists.
-        if isempty(obj.phaseCorrOpts.trackedPeakInd)
-            optInd = obj.findOptimalPeakInd();
-            if ~isnan(optInd)
-                obj.phaseCorrOpts.trackedPeakInd = optInd;
-            end
-        end
-    end
-
-    function [optInd, isSafeLine, peakLocsCell] = findOptimalPeakInd(obj, peakInd)
-    % Find which phase-correction peaks can be tracked inside the output domain.
-    %
-    %   [optInd, isSafeLine, peakLocsCell] = findOptimalPeakInd(obj, peakInd)
-    %
-    %   Detects the reference peak train on every phase-correction line and
-    %   determines which peaks lie inside the output domain while keeping a
-    %   clearance of phaseCorrOpts.peakClearance fringe periods from the
-    %   starting edge, so that motion of the surface cannot move the peak
-    %   out of view. The first and last detected peaks are never eligible
-    %   because the local-wavelength stencil in preprocessRefImage needs a
-    %   neighbor on each side.
-    %
-    %   optInd        - recommended trackedPeakInd: the eligible peak
-    %                   closest to the starting edge, maximized over the
-    %                   lines so the choice is valid on all of them. NaN
-    %                   when no line has an eligible peak, or when the
-    %                   inputs listed under "prerequisites" below are not
-    %                   set.
-    %   isSafeLine    - per-line logical: true where the candidate peakInd
-    %                   is eligible. All false when peakInd is omitted or
-    %                   empty.
-    %   peakLocsCell  - detected peak positions per line, RAW-frame
-    %                   coordinates, flipped for startEdge 'right'/'bottom'
-    %
-
-        if nargin < 2
-            peakInd = [];
-        end
-
-        nLines = length(obj.phaseCorrOpts.lineInds);
-        optInd = nan;
-        isSafeLine = false(1, nLines);
-        peakLocsCell = cell(1, nLines);
-
-        % prerequisites: reference image, correction lines, fringe period,
-        % pattern normal axis, and output-domain geometry must all exist
-        if isempty(obj.imgData.refRaw) || nLines == 0 ...
-                || ~isfield(obj.fringe, 'periodOrg') ...
-                || isempty(obj.fringe.periodOrg) ...
-                || isnan(obj.fringe.periodOrg) ...
-                || strlength(string(obj.fringe.normalAxis)) == 0 ...
-                || isempty(obj.procOpts.compRectOrg) ...
-                || isempty(obj.procOpts.outputRectOrg)
-            return
-        end
-
-        % safe window along the pattern normal axis, RAW frame
-        compRectOrg = obj.procOpts.compRectOrg;
-        outputRectOrg = obj.procOpts.outputRectOrg;
-        if strcmpi(obj.fringe.normalAxis, 'X')
-            winStart = compRectOrg(1) + outputRectOrg(1) - 1;
-            winEnd   = winStart + outputRectOrg(3);
-        else
-            winStart = compRectOrg(2) + outputRectOrg(2) - 1;
-            winEnd   = winStart + outputRectOrg(4);
-        end
-
-        safetyDist = obj.phaseCorrOpts.peakClearance * obj.fringe.periodOrg;
-
-        % the starting edge is winEnd for 'right'/'bottom' (where the peak
-        % trains are flipped) and winStart otherwise
-        if strcmpi(obj.phaseCorrOpts.startEdge, 'right') || strcmpi(obj.phaseCorrOpts.startEdge, 'bottom')
-            safeLo = winStart;
-            safeHi = winEnd - safetyDist;
-        else
-            safeLo = winStart + safetyDist;
-            safeHi = winEnd;
-        end
-
-        % detect and evaluate every line
-        optIndsPerLine = nan(1, nLines);
-        for i = 1:nLines
-            [~, peakLocs] = detectFringePeaks(obj, obj.imgData.refRaw, obj.phaseCorrOpts.lineInds(i));
-
-            if strcmpi(obj.phaseCorrOpts.startEdge, 'right') || strcmpi(obj.phaseCorrOpts.startEdge, 'bottom')
-                peakLocs = flip(peakLocs);
-            end
-
-            peakLocsCell{i} = peakLocs;
-
-            % inside the safe window, with a neighbor on each side
-            eligible = peakLocs >= safeLo & peakLocs <= safeHi;
-            if ~isempty(eligible)
-                eligible(1) = false;
-                eligible(end) = false;
-            end
-
-            firstEligible = find(eligible, 1, 'first');
-            if ~isempty(firstEligible)
-                optIndsPerLine(i) = firstEligible;
-            end
-
-            if ~isempty(peakInd) && peakInd >= 2 && peakInd <= length(peakLocs) - 1
-                isSafeLine(i) = eligible(peakInd);
-            end
-        end
-
-        if ~all(isnan(optIndsPerLine))
-            optInd = max(optIndsPerLine);   % NaN lines are ignored by max
-        end
-    end
-
-    function [peakVals, peakLocs] = detectFringePeaks(obj, img, lineInd)
-        compRectOrg = obj.procOpts.compRectOrg;
-        if strcmpi(obj.fringe.normalAxis, 'X')
-            cropStart = compRectOrg(1);
-            cropEnd = compRectOrg(1) + compRectOrg(3);
-            phaseCorrLine = double(img(lineInd, :));
-        else
-            cropStart = compRectOrg(2);
-            cropEnd = compRectOrg(2) + compRectOrg(4);
-            phaseCorrLine = double(img(:, lineInd));
-        end
-
-        segment = phaseCorrLine(cropStart:cropEnd);
-        [minHeight, minProm] = FtpSolver.peakThresholds(segment, ...
-            obj.phaseCorrOpts.peakMinFrac, obj.phaseCorrOpts.peakPromFrac);
-
-        isPeak = islocalmax(phaseCorrLine, ...
-                            'MinProminence', minProm, ...
-                            'MinSeparation', 0.6*obj.fringe.periodOrg, ...
-                            'FlatSelection', 'first');
-        peakLocs = find(isPeak & phaseCorrLine > minHeight);
-        peakVals = phaseCorrLine(peakLocs);
     end
 end
 
@@ -3059,46 +3900,69 @@ end
 methods (Access = private)
     function readRefImage(obj, refPath)
     % Read the reference image into imgData.refRaw.
-    %   Averages over the whole set if given a Davis .set file.
+    %   Averages over all frames if given a Davis .set file or a Phantom
+    %   .cine file.
         refPath = FtpSolver.absolutePath(refPath);
         obj.source.refPath = refPath;
         [~, ~, ext] = fileparts(refPath);
-
-        if strcmpi(ext, ".set")
-            img = obj.readDavisFrame(refPath, obj.source.refCamInd, 'avg');
-        elseif strcmpi(ext, ".im7")
-            img = obj.readDavisFrame(refPath, obj.source.refCamInd);
-        elseif ismember(lower(extractAfter(ext, ".")), [imformats().ext])
-            img = imread(refPath);
-        else
-            error("Invalid file type for reference image.")
+        ext = lower(ext);
+        
+        switch ext
+            case ".set"
+                img = obj.readDavisFrame(refPath, obj.source.refCamInd, 'avg');
+            case ".cine"
+                [~, info] = readCine(refPath);
+                Nt = info.imageCount;
+                img = sum(readCine(refPath, 1:Nt), 3, 'double') / Nt;
+            case ".im7"
+                img = obj.readDavisFrame(refPath, obj.source.refCamInd);
+            case {".tiff", ".tif"}
+                img = FtpSolver.readTiffFrame(refPath);
+            otherwise
+                if ~ismember(extractAfter(ext, "."), [imformats().ext])
+                    error("Invalid file type for dataset.")
+                end
+                img = imread(refPath);
         end
-        obj.imgData.refRaw = double(img);
+        obj.imgData.refRaw = img;
     end
 
     function initDataset(obj, dataPath)
     % Record where the frames of the dataset are.
-    %   dataPath - a Davis .set file, or any one file of an image sequence.
-    %              Every other file with the same extension in that folder
-    %              is treated as a frame, in file-name order.
+    %   dataPath - a Davis .set file, a Phantom .cine file, or any one
+    %              file of an image sequence. For an image sequence, every
+    %              other file with the same extension in that folder is
+    %              treated as a frame, in file-name order.
         dataPath = FtpSolver.absolutePath(dataPath);
         [folder, ~, ext] = fileparts(dataPath);
+        ext = lower(ext);
         obj.source.dataPath = dataPath;
 
-        if strcmpi(ext, ".set")
-            obj.source.dataFormat = "set";
-            obj.source.frameFiles = strings(0, 1);
-            nFrames = lvsetsize(char(dataPath));
-        else
-            if strcmpi(ext, ".im7")
+        switch ext
+            case ".set"
+                obj.source.dataFormat = "set";
+                obj.source.frameFiles = strings(0, 1);
+                nFrames = lvsetsize(char(dataPath));
+            case ".cine"
+                obj.source.dataFormat = "cine";
+                obj.source.frameFiles = strings(0, 1);
+                [~, info] = readCine(dataPath);
+                nFrames = info.imageCount;
+            case ".im7"
                 obj.source.dataFormat = "im7";
-            elseif ismember(lower(extractAfter(ext, ".")), [imformats().ext])
+                obj.source.frameFiles = obj.listFrameFiles(folder, ext);
+                nFrames = numel(obj.source.frameFiles);
+            case {".tiff", ".tif"}
+                obj.source.dataFormat = "tiff";
+                obj.source.frameFiles = obj.listFrameFiles(folder, ext);
+                nFrames = numel(obj.source.frameFiles);
+            otherwise
+                if ~ismember(extractAfter(ext, "."), [imformats().ext])
+                    error("Invalid file type for dataset.")
+                end
                 obj.source.dataFormat = "image";
-            else
-                error("Invalid file type for dataset.")
-            end
-            obj.source.frameFiles = obj.listFrameFiles(folder, ext);
-            nFrames = numel(obj.source.frameFiles);
+                obj.source.frameFiles = obj.listFrameFiles(folder, ext);
+                nFrames = numel(obj.source.frameFiles);
         end
 
         obj.source.fullRange = [1, nFrames];
@@ -3136,18 +4000,21 @@ methods (Access = private)
     end
 
     function img = readImage(obj, timestep)
-    % Read frame timestep of the dataset as a double image.
+    % Read frame timestep of the dataset.
         switch obj.source.dataFormat
             case "set"
                 img = obj.readDavisFrame(obj.source.dataPath, obj.source.dataCamInd, timestep);
             case "im7"
                 img = obj.readDavisFrame(obj.source.frameFiles(timestep), obj.source.dataCamInd);
+            case "cine"
+                img = readCine(obj.source.dataPath, timestep);
+            case "tiff"
+                img = FtpSolver.readTiffFrame(obj.source.frameFiles(timestep));
             case "image"
                 img = imread(obj.source.frameFiles(timestep));
             otherwise
                 error("No dataset loaded.")
         end
-        img = double(img);
     end
 
     function reloadInputs(obj)
@@ -3170,7 +4037,7 @@ methods (Access = private)
         end
     end
 
-    function readCameraCalibration(obj, calibPath, camNumber)
+    function readCameraCalibration(obj, calibPath, camInd)
         % Read camera calibration from .mat or .xml file.
         [~, ~, ext] = fileparts(calibPath);
 
@@ -3190,8 +4057,8 @@ methods (Access = private)
 
         elseif strcmpi(ext, '.xml')
             calibCell = readDavisCalibration(calibPath);
-            calibData = calibCell{camNumber,1};
-            calibType = calibCell{camNumber,2};
+            calibData = calibCell{camInd,1};
+            calibType = calibCell{camInd,2};
 
             if strcmpi(calibType, "pinhole")
                 obj.cameraCalib = calibData;
@@ -3242,8 +4109,9 @@ methods (Access = private)
             obj.cameraCalib.type = calibType;
         end
 
-        obj.cameraCalib.path = calibPath;
-        obj.cameraCalib.camNum = camNumber;
+        obj.cameraCalib.path = FtpSolver.absolutePath(calibPath);
+        obj.cameraCalib.camInd = camInd;
+        obj.buildRectificationMap();
     end
 
     function storePinholeScaling(obj, scalingStruct)
@@ -3266,24 +4134,28 @@ methods (Access = private)
     end
 
     function rectifyRefImage(obj)
-        obj.imgData.refRaw = obj.rectify(obj.imgData.refRaw);
+        obj.imgData.refRaw = FtpSolver.rectifyFrame(obj, obj.imgData.refRaw);
         obj.updateGeometry();
     end
 
-    function imgRectified = rectify(obj, img)
-        if ~isempty(obj.procOpts.burntPixelMask)
-            img = obj.interpBurntPixels(img);
+    function buildRectificationMap(obj)
+    % Precompute where every rectified pixel samples the raw camera image.
+    %   For a pinhole calibration, finds for every pixel of the rectified
+    %   image the point of the raw camera image it comes from: the pixel
+    %   centre is taken back through the projective transform pTransform
+    %   to the undistorted camera image, and the lens distortion of the
+    %   intrinsics is then applied to it. The column and row of that point
+    %   are stored in cameraCalib.mapCols and mapRows.
+        if ~strcmpi(obj.cameraCalib.type, 'pinhole')
+            return
         end
 
-        if strcmpi(obj.cameraCalib.type, 'polynomial')
-            imgRectified = interp2(obj.cameraCalib.Gx, obj.cameraCalib.Gy, double(img), obj.cameraCalib.GSx, obj.cameraCalib.GSy, 'linear');
-            imgRectified(isnan(imgRectified)) = 0;
-        elseif strcmpi(obj.cameraCalib.type, 'pinhole')
-            imgRectified = undistortImage(img, obj.cameraCalib.intrinsics);
-            imgRectified = imwarp(imgRectified, obj.cameraCalib.pTransform);
-        else            % no camera calibration
-            imgRectified = img;
-        end
+        RB = obj.cameraCalib.scaling.imageRB;
+        [col, row] = meshgrid(1:RB.ImageSize(2), 1:RB.ImageSize(1));
+        [xWorld, yWorld] = intrinsicToWorld(RB, col, row);
+        [xUndist, yUndist] = transformPointsInverse(obj.cameraCalib.pTransform, xWorld, yWorld);
+        [obj.cameraCalib.mapCols, obj.cameraCalib.mapRows] = ...
+            FtpSolver.distortPixels(obj.cameraCalib.intrinsics, xUndist, yUndist);
     end
 
     function checkBurntPixelMask(obj, mask)
@@ -3340,18 +4212,6 @@ methods (Access = private)
         obj.procOpts.burntPixelStruct.linIdx = lin;
         obj.procOpts.burntPixelStruct.boundaryIdx = bLin;
         obj.procOpts.burntPixelStruct.weights = A \ B;
-    end
-
-    function img = interpBurntPixels(obj, img)
-        if isempty(obj.procOpts.burntPixelStruct)
-            obj.prepBurntPixelInterp();
-        end
-
-        lin = obj.procOpts.burntPixelStruct.linIdx;
-        bLin = obj.procOpts.burntPixelStruct.boundaryIdx;
-        W = obj.procOpts.burntPixelStruct.weights;
-
-        img(lin) = W * img(bLin);
     end
 
     function updateGeometry(obj)
@@ -3419,7 +4279,7 @@ methods (Access = private)
         compRect(4) = min(NyScaled - compRect(2), compRect(4));
         obj.procOpts.compRect = compRect;
 
-        % the dimensions of the resized and cropped reference image is
+        % the dimensions of the resized and cropped reference image are
         % required to initialize arrays
         % obj.imgData.ref is reinitialized in preprocessRefImage()
         obj.imgData.ref = imcrop(obj.imgData.refScaled, obj.procOpts.compRect);
@@ -3531,30 +4391,6 @@ methods (Access = private)
         [Ny, Nx] = size(obj.worldCoords.mesh.x);
         rowInds = r(2) : min(Ny, r(2) + r(4));
         colInds = r(1) : min(Nx, r(1) + r(3));
-    end
-
-    function output = RAW2STACK(obj, input)
-    % Convert (row, col) values from RAW to STACK frame.
-        rf = obj.procOpts.resizeFactor;
-        rf_o = obj.procOpts.resizeFactorOutput;
-        compRect = obj.procOpts.compRect;
-
-        rows = input(:,1);
-        cols = input(:,2);
-
-        % RAW to SCALED
-        rowsScaled = FtpSolver.rescaleCoord(rows, rf);
-        colsScaled = FtpSolver.rescaleCoord(cols, rf);
-
-        % SCALED to COMP
-        rowsCrop = rowsScaled - compRect(2) + 1;
-        colsCrop = colsScaled - compRect(1) + 1;
-
-        % COMP to STACK
-        rowsStack = FtpSolver.rescaleCoord(rowsCrop, rf_o);
-        colsStack = FtpSolver.rescaleCoord(colsCrop, rf_o);
-
-        output = round([rowsStack, colsStack]);
     end
 
     function createResultFile(obj, quantity, dims)
@@ -3698,6 +4534,7 @@ methods (Access = private)
         entries(end + 1, :) = {"Frames with phase correction failures", ...
             numel(obj.diagnostics.phaseCorrectionFailures)};
         entries(end + 1, :) = {"Frames with flagged regions", nFlaggedFrames};
+        entries(end + 1, :) = {"Workers (0 = none)", obj.procOpts.nWorkers};
         sections(end + 1, :) = {"Run", entries};
 
         % ---- input ----
@@ -3717,7 +4554,7 @@ methods (Access = private)
         if ~strcmpi(calib.type, "none")
             entries(end + 1, :) = {"File", calib.path};
             if endsWith(calib.path, ".xml", 'IgnoreCase', true)
-                entries(end + 1, :) = {"Camera number", calib.camNum};
+                entries(end + 1, :) = {"Camera index", calib.camInd};
             end
         end
         entries(end + 1, :) = {"Image rotation (deg)", obj.procOpts.imgRotAngle};
@@ -3781,23 +4618,13 @@ methods (Access = private)
 
         % ---- unwrapping ----
         entries = {
-            "Method",                   obj.procOpts.unwrapMethod
+            "Unwrapping",               obj.procOpts.unwrapping
             "Margin [x y] (RAW px)",    obj.procOpts.unwrapMarginOrg
             };
-        % fault detection runs only when the phase is unwrapped
-        if obj.procOpts.unwrapMethod ~= "none"
-            faultSettings = obj.procOpts.faultDetection;
-            entries = [entries; {
-                "Fault median window (periods)",        faultSettings.medianWindowPeriods
-                "Fault residual threshold (x median)",  faultSettings.residualFactor
-                "Fault length to flag (periods)",       faultSettings.lengthToFlagPeriods
-                "Flag padding (periods)",               faultSettings.dilationPeriods
-                "Flag merge radius (periods)",          faultSettings.closePeriods
-                }];
-            if obj.procOpts.unwrapMethod == "2D"
-                entries(end + 1, :) = {"Fault length for unwrap2D (periods)", ...
-                    faultSettings.lengthFor2DPeriods};
-            end
+
+        if obj.procOpts.unwrapping
+            entries(end + 1, :) = {"Padding around residue boxes (periods)", ...
+                obj.procOpts.faultDetection.flagPaddingPeriods};
         end
         sections(end + 1, :) = {"Unwrapping", entries};
 
@@ -4176,21 +5003,20 @@ methods (Access = private, Static)
         output.refRaw       = [];
         output.refScaled    = [];
         output.ref          = [];
-        output.curr         = [];
+        output.stack        = [];
     end
 
     function output = defaultPhaseData()
-        output.curr             = [];
-        output.prev             = [];
         output.stack            = [];
         output.refComplexCoeffs = [];
         output.bandpassFilter   = [];
         output.fourierPadding   = [0, 0];
+        output.waveletFilters   = [];
+        output.waveletPadding   = 0;
     end
 
     function output = defaultElevData()
         output.stack    = [];
-        output.curr     = [];
     end
 
     function output = defaultFringe()
@@ -4209,7 +5035,7 @@ methods (Access = private, Static)
         output.waveletDivisions     = [];
         output.waveletSigma         = 0.65;
         output.waveletGamma         = 0.6;
-        output.filterWidthFrac      = 0.5;
+        output.filterWidthFrac      = 0.4;
         output.filterAspectRatio    = 1;
     end
 
@@ -4226,7 +5052,7 @@ methods (Access = private, Static)
 
     function output = defaultProcOpts()
         output.solveRange           = [];
-        output.unwrapMethod         = "1D";
+        output.unwrapping           = true;
         output.unwrapMarginOrg      = []; % [marginX marginY], RAW frame
         output.unwrapMargin         = []; % [marginX marginY], COMP frame
         output.imgRotAngle          = 0;  % in degrees and positive clockwise
@@ -4243,23 +5069,11 @@ methods (Access = private, Static)
         output.outputRect           = [];
         output.resizeFactor         = 1;
         output.resizeFactorOutput = 0.5;
+        output.nWorkers             = 0;    % frames processed at the same time; 0 = no workers
+        output.readAhead            = [];   % frames read ahead of the workers; [] = nWorkers
 
-        % fault detection in unwrapAndFlag
-        % lengths are in fringe periods
-        output.faultDetection.medianWindowPeriods = 1.5;  % median filter on the phase gradient magnitude
-        output.faultDetection.residualFactor      = 1000; % residual threshold, as a multiple of its median
-        output.faultDetection.lengthFor2DPeriods  = 0.6;  % fault length above which unwrap2D runs (method "2D")
-        output.faultDetection.lengthToFlagPeriods = 0.2;  % fault length above which faults are recorded
-        output.faultDetection.dilationPeriods     = 1;    % padding around recorded faults
-        output.faultDetection.closePeriods        = 1.2;  % closing radius that merges nearby faults
-    end
-
-    function output = defaultLoopState()
-        output.stackInd         = 0;
-        output.timestep         = [];
-        output.isFirstTimestep  = false;
-        output.bufferIndex      = 1;
-        output.discardFrame     = false;
+        % fault repair and flagging in unwrapAndFlag
+        output.faultDetection.flagPaddingPeriods = 1.5;     % padding (fringe periods) around the residue boxes in the flagged regions
     end
 
     function output = defaultCameraCalib()
@@ -4275,11 +5089,11 @@ methods (Access = private, Static)
 
     function output = defaultWorldCoords()
         output.mesh                     = [];
-        output.scaling.X.SlopeOrg       = 1;
+        output.scaling.X.SlopeOrg       = NaN;
         output.scaling.X.Offset         = 0;
-        output.scaling.Y.SlopeOrg       = 1;
+        output.scaling.Y.SlopeOrg       = NaN;
         output.scaling.Y.Offset         = 0;
-        output.scaling.mmPerPixelOrg    = 1;
+        output.scaling.mmPerPixelOrg    = NaN;
     end
 
     function output = defaultElevModel()
@@ -4302,6 +5116,37 @@ methods (Access = private, Static)
         output.solveTime = [];
     end
 
+    function [xd, yd] = distortPixels(intrinsics, x, y)
+    % Apply the lens distortion of a cameraIntrinsics object to pixel coordinates.
+    %   (x, y) are one-based pixel coordinates in the undistorted image,
+    %   (xd, yd) the corresponding coordinates in the raw camera image.
+    %   Radial (two or three coefficients) and tangential distortion, as
+    %   modeled by undistortImage.
+        K = intrinsics.K;
+        fx = K(1, 1);
+        fy = K(2, 2);
+        skew = K(1, 2);
+        cx = K(1, 3);
+        cy = K(2, 3);
+
+        % normalized image coordinates
+        yn = (y - cy)/fy;
+        xn = (x - cx - skew*yn)/fx;
+        r2 = xn.^2 + yn.^2;
+
+        k = intrinsics.RadialDistortion;
+        radial = 1 + k(1)*r2 + k(2)*r2.^2;
+        if numel(k) > 2
+            radial = radial + k(3)*r2.^3;
+        end
+        p = intrinsics.TangentialDistortion;
+        xnd = xn.*radial + 2*p(1)*xn.*yn + p(2)*(r2 + 2*xn.^2);
+        ynd = yn.*radial + p(1)*(r2 + 2*yn.^2) + 2*p(2)*xn.*yn;
+
+        xd = single(fx*xnd + skew*ynd + cx);
+        yd = single(fy*ynd + cy);
+    end
+
     function out = rescaleCoord(x, scale)
     % Map a coordinate between frames related by imresize.
         % scale about the image edge
@@ -4318,12 +5163,6 @@ methods (Access = private, Static)
     function n = shrunkArrSize(sz, scale)
     % Rows and columns returned by shrinkArr for an array of size sz.
         n = max(1, floor(scale*sz + (1 - scale)/2 + 1e-9));
-    end
-
-    function len = faultLength(faults)
-    % Approximate total length, in pixels, of the faults in a mask.
-        % a 2*pi fault marks a line two pixels wide.
-        len = nnz(faults) / 2;
     end
 
     function delta = quadPeakOffset(fm, f0, fp)
@@ -4424,16 +5263,18 @@ methods (Access = private, Static)
                 image = imageFullSize;
             end
 
-            if i == 1
-                imageSum = zeros(size(image)); % initialize on first iteration
+            if ~isscalar(timestep)
+                if i == 1
+                    imageSum = zeros(size(image));
+                end
+                imageSum = imageSum + double(image);
             end
-            imageSum = imageSum + double(image);
         end
 
-        if length(timestep) > 1
-            image = imageSum/length(timestep);
+        if ~isscalar(timestep)
+            image = imageSum / numel(timestep);
         end
-
+        
         scaling = temp.Frames{camInd}.Scales;
         scaling.X.SlopeOrg = scaling.X.Slope;
         scaling.Y.SlopeOrg = scaling.Y.Slope;
@@ -4473,53 +5314,7 @@ methods (Access = private, Static)
             s = "(" + class(v) + ")";
         end
     end
-
-    function W4D = morletTransform2D(img, scales, anglesRad, sigma, gamma)
-    % Two-dimensional continuous wavelet transform with the Morlet wavelet.
-    %   W4D = morletTransform2D(img, scales, anglesRad, sigma, gamma) returns
-    %   the complex coefficients of IMG as an array of size
-    %   [size(img,1), size(img,2), numel(scales), numel(anglesRad)].
-    %   Gives the same result as the Wavelet Toolbox call
-    %       cwtft2(img, wavelet = {"morlet", {6, sigma, gamma}}, ...
-    %              scales = scales, angles = anglesRad, norm = "L1")
-    %   with its singleton plane dimension removed.
-    %
-    %   The wavelet is built in the Fourier domain. For scale a and angle
-    %   theta, the angular wavenumbers (kx, ky), in radians per pixel, are
-    %   rotated and stretched into
-    %       u = a*(kx*cos(theta) - ky*sin(theta))
-    %       v = a*(kx*sin(theta) + ky*cos(theta))
-    %   and the filter is the Gaussian
-    %       exp(-sigma^2*((u - omega0)^2 + (gamma*v)^2)/2),  omega0 = 6,
-    %   centered at (kx, ky) = (omega0/a)*(cos(theta), -sin(theta)).
-    %   sigma sets the filter width and gamma its anisotropy.
-    %   Each filter is scaled to a peak gain of one on the sampled grid,
-    %   equivalent to the L1 normalization of cwtft2.
-
-        omega0 = 6;
-        [nRows, nCols] = size(img);
-        F = fft2(img);
-
-        % wavenumber axes
-        kx = 2*pi/nCols * [0:floor((nCols-1)/2), floor((nCols-1)/2)-nCols+1:-1];
-        ky = 2*pi/nRows * [0:floor((nRows-1)/2), floor((nRows-1)/2)-nRows+1:-1];
-        [KX, KY] = meshgrid(kx, ky);
-
-        W4D = zeros(nRows, nCols, numel(scales), numel(anglesRad), 'like', F);
-        for iA = 1:numel(anglesRad)
-            cosA = cos(anglesRad(iA));
-            sinA = sin(anglesRad(iA));
-            for iS = 1:numel(scales)
-                a = scales(iS);
-                u = a*(cosA*KX - sinA*KY);
-                v = a*(sinA*KX + cosA*KY);
-                mask = exp(-sigma^2 * ((u - omega0).^2 + (gamma*v).^2)/2);
-                mask = mask/max(mask, [], 'all');
-                W4D(:, :, iS, iA) = ifft2(F .* mask);
-            end
-        end
-    end
-    
+  
     function surfaceCoeffs = fitCoeffSurfaces(coeffMatOrg)
     % Fit a second-order surface to each pixelwise coefficient plane.
     %   Each plane is fitted by least squares over its finite
@@ -4562,6 +5357,7 @@ methods (Access = private, Static)
     end
 
     function [L, d] = fitTakedaModel(phaseVec, heightVec, weights, f0, boundsL, boundsD, dScale)
+
     % Bounded weighted least-squares fit of h = L*dPhi./(dPhi - 2*pi*f0*d).
     %   Minimizes sum((weights.*(h - model)).^2). L enters the model
     %   linearly, so for a fixed d the best L follows in closed form and is
@@ -4584,19 +5380,196 @@ methods (Access = private, Static)
         d = dScale*tan(theta);
         L = bestL(shape(d));
     end
+
+    function drawFaultFrame(fig, step)
+        % Move a testFaultDetection figure step timesteps and redraw it.
+        %   The figure's UserData holds the frames, the index of the frame
+        %   shown and the graphics handles.
+        state = fig.UserData;
+        index = min(max(state.index + step, 1), numel(state.frames));
+        if index == state.index
+            return
+        end
+        frame = state.frames{index};
+        ax = state.axesHandles;
+        im = state.images;
+
+        im(1).CData = frame.image;
+        clim(ax(1), prctile(frame.image, [1 99], 'all'));
+
+        delete(state.overlays);
+        state.overlays = gobjects(0);
+        if frame.discarded
+            blank = nan(size(frame.image));
+            im(2).CData = blank;
+            im(3).CData = blank;
+            im(4).CData = zeros(size(frame.image));
+        else
+            im(2).CData = frame.wrapped;
+            im(3).CData = frame.phase;
+            im(4).CData = double(frame.faults);
+
+            % a residue sits at the centre of its 2x2 square
+            [rowP, colP] = find(frame.charge > 0);
+            [rowN, colN] = find(frame.charge < 0);
+            state.overlays(end + 1) = line(ax(2), 'XData', colP + 0.5, 'YData', rowP + 0.5, ...
+                'LineStyle', 'none', 'Marker', 'o', 'MarkerSize', 6, ...
+                'Color', [0.85 0.2 0.15], 'LineWidth', 1.5);
+            state.overlays(end + 1) = line(ax(2), 'XData', colN + 0.5, 'YData', rowN + 0.5, ...
+                'LineStyle', 'none', 'Marker', 'o', 'MarkerSize', 6, ...
+                'Color', [0.1 0.45 0.85], 'LineWidth', 1.5);
+
+            for k = 1:size(frame.boxes, 1)
+                b = frame.boxes(k, :);
+                position = [b(3) - 0.5, b(1) - 0.5, b(4) - b(3) + 1, b(2) - b(1) + 1];
+                state.overlays(end + 1) = rectangle(ax(2), 'Position', position, ...
+                    'EdgeColor', [1 0.75 0], 'LineWidth', 1.5);
+                state.overlays(end + 1) = rectangle(ax(4), 'Position', position, ...
+                    'EdgeColor', [0.6 0.8 1], 'LineWidth', 1.5);
+            end
+            for k = 1:size(frame.flagRects, 1)
+                state.overlays(end + 1) = rectangle(ax(3), 'Position', frame.flagRects(k, :), ...
+                    'EdgeColor', 'r', 'LineWidth', 1.5);
+            end
+        end
+
+        state.layout.Title.String = frame.summary + ...
+            ". Left and right arrow keys change the timestep.";
+        state.index = index;
+        fig.UserData = state;
+    end
+
+    function q = unwrapAlong(p, dim)
+    % Reimplementation of unwrap() for speed.
+        if ~allfinite(p)
+            q = unwrap(p, [], dim);
+            return
+        end
+
+        jump = diff(p, 1, dim);
+        isJump = find(abs(jump) >= pi);
+        turns = jump(isJump) ./ (2*pi);
+        roundDown = abs(rem(turns, 1)) <= 0.5;
+        turns(roundDown) = fix(turns(roundDown));
+        turns = round(turns);
+
+        % index in p of the second sample of each jump
+        n = size(p, 1);
+        if dim == 1
+            pIdx = isJump + ceil(isJump ./ (n - 1));
+        else
+            pIdx = isJump + n;
+        end
+
+        nTurns = zeros(size(p), 'like', p);
+        nTurns(pIdx) = turns;
+        q = p - (2*pi)*cumsum(nTurns, dim);
+    end
+
+    function [filters, padSize] = morletFilters(imgSize, scales, anglesDeg, sigma, gamma)
+    % Fourier-domain Morlet filters, one per scale and angle.
+    %   Built for an image of size imgSize after morletCWT has padded it by
+    %   padSize on every side.
+    %   2-D: the wavenumbers (kx, ky), in radians per pixel, are rotated by
+    %   each angle theta and stretched by each scale a,
+    %       u = a*(kx*cos(theta) - ky*sin(theta))
+    %       v = a*(kx*sin(theta) + ky*cos(theta))
+    %   and the filter is exp(-sigma^2*((u - omega0)^2 + (gamma*v)^2)/2),
+    %   omega0 = 6, scaled to a peak gain of one (the L1 normalization of
+    %   cwtft2).
+    %   1-D: the analytic Morlet exp(-sigma^2*(a*k - omega0)^2/2), with one
+    %   filter per scale. 
+    %   Output: [rows cols nScales nAngles] in 2-D, [1 N nScales] in 1-D.
+        omega0 = 6;
+        padSize = ceil(3*sigma*max(scales));
+
+        if min(imgSize) == 1
+            N = max(imgSize) + 2*padSize;
+            k = (2*pi/N) * [0:floor(N/2), -ceil(N/2)+1:-1];
+            filters = zeros(1, N, numel(scales));
+            for iS = 1:numel(scales)
+                filters(1, :, iS) = exp(-sigma^2 * (scales(iS)*k - omega0).^2 / 2);
+            end
+        else
+            nRows = imgSize(1) + 2*padSize;
+            nCols = imgSize(2) + 2*padSize;
+            kx = 2*pi/nCols * [0:floor((nCols-1)/2), floor((nCols-1)/2)-nCols+1:-1];
+            ky = 2*pi/nRows * [0:floor((nRows-1)/2), floor((nRows-1)/2)-nRows+1:-1];
+            [KX, KY] = meshgrid(kx, ky);
+            anglesRad = deg2rad(anglesDeg);
+            filters = zeros(nRows, nCols, numel(scales), numel(anglesRad));
+            for iA = 1:numel(anglesRad)
+                cosA = cos(anglesRad(iA));
+                sinA = sin(anglesRad(iA));
+                for iS = 1:numel(scales)
+                    a = scales(iS);
+                    u = a*(cosA*KX - sinA*KY);
+                    v = a*(sinA*KX + cosA*KY);
+                    mask = exp(-sigma^2 * ((u - omega0).^2 + (gamma*v).^2)/2);
+                    filters(:, :, iS, iA) = mask/max(mask, [], 'all');
+                end
+            end
+        end
+        filters(filters < 1e-12) = 0;
+        filters = single(filters);
+    end
+
+    function W4D = morletCWT(img, filters, padSize, fringeNormalAxis)
+    % Continuous Morlet wavelet transform of a 1-D or 2-D input.
+    %   Returns the complex CWT coefficients of IMG as an array of size
+    %   [size(IMG,1), size(IMG,2), nScales, nAngles], L1-normalized.
+    %   filters and padSize come from morletFilters, built for an image of
+    %   the size of IMG: the image is padded by padSize on every side, and
+    %   its spectrum is multiplied by each filter and transformed back.
+    %
+    %   2-D input: one filter per scale and angle. With fringeNormalAxis
+    %   'X' or 'Y', the padding is zeros across the fringes (along that
+    %   axis) and mirrored along them; otherwise zeros on all sides.
+    %
+    %   1-D input (row or column vector): one filter per scale, nAngles = 1,
+    %   zero padding at both ends.
+        if ~exist('fringeNormalAxis', 'var')
+            fringeNormalAxis = '';
+        end
+
+        if min(size(img)) == 1
+            isCol = iscolumn(img);
+            sig = padarray(img(:).', [0 padSize], 0);      % work on a padded row
+            fSig = fft(sig);
+            W4D = ifft(fSig .* filters, [], 2);     % one row per scale
+            W4D = W4D(1, padSize+1:end-padSize, :);
+            if isCol
+                W4D = permute(W4D, [2 1 3 4]);
+            end
+        else
+            if strcmpi(fringeNormalAxis, 'X')
+                paddedImg = padarray(img, [0 padSize], 0);
+                paddedImg = padarray(paddedImg, [padSize 0], 'symmetric');
+            elseif strcmpi(fringeNormalAxis, 'Y')
+                paddedImg = padarray(img, [padSize 0], 0);
+                paddedImg = padarray(paddedImg, [0 padSize], 'symmetric');
+            else
+                paddedImg = padarray(img, [padSize padSize], 0);
+            end
+            F = fft2(paddedImg);
+            W4D = zeros(size(filters, 1:4), 'like', F);
+            for iA = 1:size(filters, 4)
+                for iS = 1:size(filters, 3)
+                    W4D(:, :, iS, iA) = ifft2(F .* filters(:, :, iS, iA));
+                end
+            end
+            W4D = W4D(padSize+1:end-padSize, padSize+1:end-padSize, :, :);
+        end
+    end
 end
 
 %% ----------- Standalone functions -----------
 methods (Static)
     function img = subtractDC(img, period)
-    % Remove the low-frequency (DC) component from an image.
-    %   Applies a double box filter of width ~4 fringe periods and
-    %   subtracts the result.
-    %
-        filterSize = 2*floor(2*period) + 1;
-        dc = imboxfilt(img, filterSize, 'padding', 'symmetric');
-        dc = imboxfilt(dc, filterSize, 'padding', 'symmetric');
-        img = double(img) - double(dc);
+    % Remove the slowly varying component of an image.
+        N = 2*floor(2*period) + 1;
+        dc = imgaussfilt(img, sqrt((N^2-1)/6), 'Padding', 'symmetric');
+        img = img - dc;
     end
 
     function data = subtractPlane(data, downscaleFactor)
@@ -4635,13 +5608,10 @@ methods (Static)
     %   period      - fringe period in pixels
     %   normalAxis  - 'X' if the pattern normal is closer to the x axis,
     %                 'Y' otherwise
-    %   tiltAngle   - signed angle in degrees, in [-45, 45], between the
-    %                 pattern normal (carrier wave vector) and the selected
-    %                 axis; 0 when the fringes are perfectly aligned.
-    %                 Equivalently, the tilt of the fringe lines away from
-    %                 the perpendicular axis. Positive when the normal is
-    %                 rotated from the selected positive axis toward the
-    %                 other positive axis.
+    %   tiltAngle   - angle in degrees, in [-45, 45], from the positive
+    %                 normalAxis to the pattern normal, positive towards
+    %                 the other positive axis. 0 when the fringes are
+    %                 aligned with the image axes.
     %   normalVec   - fringe normal unit vector [vx, vy]
     %
         img = double(img);
@@ -4682,9 +5652,9 @@ methods (Static)
         % sub-bin refinement: quadratic interpolation of the log-magnitude
         % through the peak and its two neighbors, per frequency direction
         dx = FtpSolver.quadPeakOffset( ...
-                F(iPk, mod(jPk - 2, nx) + 1), peakVal, F(iPk, mod(jPk, nx) + 1));
+            F(iPk, mod(jPk - 2, nx) + 1), peakVal, F(iPk, mod(jPk, nx) + 1));
         dy = FtpSolver.quadPeakOffset( ...
-                F(mod(iPk - 2, ny) + 1, jPk), peakVal, F(mod(iPk, ny) + 1, jPk));
+            F(mod(iPk - 2, ny) + 1, jPk), peakVal, F(mod(iPk, ny) + 1, jPk));
 
         fx = (px(jPk) + dx)/nx;      % cycles per pixel
         fy = (py(iPk) + dy)/ny;
@@ -4705,71 +5675,11 @@ methods (Static)
         normalVec = [fx, fy]/norm([fx, fy]);
     end
 
-    function W4D = morletCWT(img, scales, anglesDeg, sigma, gamma, fringeNormalAxis)
-    % Continuous Morlet wavelet transform of a 1-D or 2-D input.
-    %   Returns the complex CWT coefficients of IMG as an array of size
-    %   [size(IMG,1), size(IMG,2), numel(SCALES), nAngles], L1-normalized.
-    %
-    %   2-D input: Morlet wavelet {Omega0 = 6, sigma, gamma}, computed by
-    %   FtpSolver.morletTransform2D.
-    %
-    %   1-D input (row or column vector): the analytic Morlet wavelet is
-    %   built directly in the Fourier domain (k0 = 6, width set by sigma).
-    %   anglesDeg and gamma are ignored and nAngles = 1.
-    %   If fringeNormalAxis ('X' or 'Y') is provided, pads the array in
-    %   that direction only and in both directions otherwise.
-
-        if ~exist('fringeNormalAxis', 'var')
-            fringeNormalAxis = '';
-        end
-        padSize = ceil(3 * sigma * max(scales));
-
-        if min(size(img)) == 1
-            % 1-D signal ----------------
-            isCol = iscolumn(img);
-            sig = padarray(img(:).', [0 padSize], 0);      % work on a padded row
-            N = numel(sig);
-            fSig = fft(sig);
-
-            % Wavenumber grid
-            k = (2*pi/N) * [0:floor(N/2), -ceil(N/2)+1:-1];
-
-            k0 = 6;   % Morlet central wavenumber
-            W4D = complex(zeros(1, N, numel(scales)));
-            for iS = 1:numel(scales)
-                a = scales(iS);
-                % Analytic Morlet in the frequency domain, L1-normalized
-                psiHat = exp(-sigma^2 * (a*k - k0).^2 / 2);
-                W4D(1, :, iS) = ifft(fSig .* psiHat);
-            end
-            W4D = W4D(1, padSize+1:end-padSize, :);
-
-            if isCol
-                W4D = permute(W4D, [2 1 3 4]);
-            end
-        else
-            % 2-D image ----------------
-            if strcmpi(fringeNormalAxis, 'X')
-                paddedImg = padarray(img, [0 padSize], 0);
-                paddedImg = padarray(paddedImg, [padSize 0], 'symmetric');
-            elseif strcmpi(fringeNormalAxis, 'Y')
-                paddedImg = padarray(img, [padSize 0], 0);
-                paddedImg = padarray(paddedImg, [0 padSize], 'symmetric');
-            else
-                paddedImg = padarray(img, [padSize padSize], 0);
-            end
-
-            W4D = FtpSolver.morletTransform2D(paddedImg, scales, ...
-                deg2rad(anglesDeg), sigma, gamma);
-            W4D = W4D(padSize+1:end-padSize, padSize+1:end-padSize, :, :);
-        end
-    end
-
     function elev = evalPolyElev(phase, coeffs)
     % Evaluate the polynomial phase-to-height model.
     % h = sum_i coeffs(:,:,i) .* phase.^(i-1)
     % coeffs planes are broadcast over the time dimension of phase.
-        elev = zeros(size(phase));
+        elev = zeros(size(phase), 'like', phase);
         for i = 1:size(coeffs, 3)
             elev = elev + phase.^(i - 1) .* coeffs(:,:,i);
         end
@@ -4809,6 +5719,45 @@ methods (Static)
             writeVideo(v, frame)
         end
         close(v)
+    end
+
+    function img = readTiffFrame(file)
+    % Read the first image of a TIFF file.
+    %   An uncompressed 8- or 16-bit greyscale file whose strips are stored
+    %   back to back is read with a single fread, several times faster than
+    %   imread. Every other TIFF is read with the Tiff object.
+        info = imfinfo(file);
+        info = info(1);
+        nBytes = info.Width * info.Height * info.BitsPerSample(1) / 8;
+        isPlain = strcmp(info.Compression, "Uncompressed") ...
+            && isscalar(info.BitsPerSample) && ismember(info.BitsPerSample, [8 16]) ...
+            && (~isfield(info, "SampleFormat") || strcmp(info.SampleFormat, "Unsigned integer")) ...
+            && strcmp(info.ByteOrder, "little-endian") ...
+            && strcmp(info.PhotometricInterpretation, "BlackIsZero") ...
+            && ~isempty(info.StripOffsets) ...
+            && all(diff(double(info.StripOffsets(:))) == double(info.StripByteCounts(1:end-1)')) ...
+            && sum(info.StripByteCounts) == nBytes;
+
+        if isPlain
+            fid = fopen(file, "r", "l");
+            if fid < 0
+                error("Cannot open %s.", file);
+            end
+            closeFile = onCleanup(@() fclose(fid));
+            fseek(fid, info.StripOffsets(1), "bof");
+            % TIFF stores the image row by row, MATLAB column by column
+            img = fread(fid, [info.Width, info.Height], "*uint" + info.BitsPerSample)';
+            if numel(img) ~= info.Width * info.Height
+                error("%s ends before the end of its image data.", file);
+            end
+        else
+            % libtiff warns about private tags that many cameras write
+            warnState = warning("off", "imageio:tiffmexutils:libtiffWarning");
+            restoreWarn = onCleanup(@() warning(warnState));
+            t = Tiff(file, "r");
+            closeTiff = onCleanup(@() t.close());
+            img = t.read();
+        end
     end
 end
 

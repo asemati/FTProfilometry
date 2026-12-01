@@ -41,9 +41,10 @@ resultsFolder   = fullfile(workDir, "Results");
 
 
 %% 2. Converting the dataset to an image sequence
-% FtpSolver reads a recording as a folder of image files (or a LaVision
-% DaVis .set/.im7 file). The dataset is distributed as NetCDF, so the
-% frames are written out once as tiff files. Two details matter here.
+% FtpSolver reads a recording as a folder of image files (or a single file
+% if LaVision .set or Phantom .cine formats are used). The dataset is
+% distributed as NetCDF, so the frames are written out once as tiff files.
+% Two details matter here.
 %
 % First, the solver orders frames by file name, so the frame numbers are
 % zero-padded. Without padding, text order would put frame 10 before
@@ -58,10 +59,10 @@ info = ncinfo(ncFile, "imageSet");
 nFrames = info.Size(3);
 frameTimes = ncread(ncFile, "time");
 frameRate = 1/diff(frameTimes(1:2));
-fprintf("%d frames at %.2g frames per second\n", nFrames, frameRate)
+fprintf("Dataset of %d frames acquired at %.2g frames per second\n", nFrames, frameRate)
 
 if ~isfolder(imageFolder)
-    mkdir(imageFolder)
+    mkdir(imageFolder);
 end
 
 % skip the conversion if it was done on an earlier run
@@ -72,13 +73,14 @@ if numel(dir(fullfile(imageFolder, "*.tiff"))) ~= nFrames
         imgBlock = ncread(ncFile, "imageSet", [1 1 k0], [Inf Inf nRead]);
         for j = 1:nRead
             imwrite(imgBlock(:, :, j), ...
-                fullfile(imageFolder, sprintf("image_%04d.tiff", k0 + j - 1)));
+                fullfile(imageFolder, sprintf("image_%04d.tiff", k0 + j - 1)), ...
+                Compression='none');
         end
     end
 end
 
 if ~isfile(refFile)
-    imwrite(ncread(ncFile, "refImage"), refFile)
+    imwrite(ncread(ncFile, "refImage"), refFile, Compression='none')
 end
 
 
@@ -91,17 +93,21 @@ end
 %   refPath       The reference image: the fringe pattern on the flat,
 %                 undisturbed surface. Every frame is compared with it,
 %                 and elevation is measured relative to this surface.
+%
 %   dataPath      Any one file of the image sequence. All files with the
 %                 same extension in its folder are taken as frames.
+%
 %   camCalibPath  A pinhole or polynomial type camera calibration. Each
 %                 image is undistorted and rectified to a view straight
 %                 down onto the reference plane, and pixel positions are
 %                 given world coordinates based on the units used in the
 %                 calibration.
+%
 %   compRect      The computational domain, [x y width height] in pixels
 %                 of the rectified image. Everything outside it is ignored,
 %                 with the exception of fringe peaks used for spatial phase
 %                 correction.
+%
 %   resizeFactor  Scales the images before they are processed. Halving the
 %                 image dimensions quarters the number of pixels and so
 %                 reduces the computation time considerably. The fringes
@@ -109,10 +115,23 @@ end
 %                 of thumb is to have a minimum of 10 pixels per fringe
 %                 period.
 %
+%   dataCamInd, refCamInd, camCalibInd
+%                 If using LaVision DaVis recordings with multiple cameras,
+%                 give the constructor the index of the camera with these
+%                 options. The same applies for the calibration file if
+%                 multiple calibrations are in one .xml file. These
+%                 parameters are equal to 1 by default.
+%
+%   burntPixelMask, burntPixelWeights
+%                 Burnt pixels can cause large local oscillations in the
+%                 phase. Use these parameters to interpolate the pixel
+%                 intensities from neighboring pixels. See Sec. 12 for more
+%                 details.
+%
 % Other options include mmPerPixel (a plain scale factor when there is no
 % camera calibration), period and normalAxis (to give the fringe period
-% and direction instead of detecting them), imgRotAngle (to rotate the
-% rectified view), and burntPixelMask (see section 12).
+% and direction instead of detecting them), and imgRotAngle (to rotate the
+% rectified view).
 %
 % During construction the reference image is rectified and the fringe
 % period and orientation are detected from its Fourier spectrum. The
@@ -217,9 +236,13 @@ vtxWaves.animateImages(400, 500, 20);
 % where a is the background intensity, b the fringe contrast, f0 the
 % carrier frequency of the projected pattern and phi the phase that the
 % surface adds by shifting the fringes. Its Fourier transform has three
-% main lobes: one at zero frequency from a, and two at +f0 and -f0 carrying
-% (b/2)exp(+i*phi) and (b/2)exp(-i*phi). As long as a, b and phi vary
-% slowly compared with the fringes, the lobes are separate.
+% main lobes, regions where the energy of the image is concentrated. If a,
+% b and phi were constant, each lobe would be a single sharp peak. Because
+% they vary across the image, each peak is spread over neighboring
+% frequencies, and the faster phi varies, the wider the lobes around +f0
+% and -f0 become. The lobe at zero frequency comes from a, and the two at
+% +f0 and -f0 carry (b/2)exp(+i*phi) and (b/2)exp(-i*phi). As long as a,
+% b and phi vary slowly compared with the fringes, the lobes are separate.
 %
 % Fourier demodulation keeps only the lobe at +f0 with a band-pass filter
 % and transforms back, which leaves (b/2)exp(i*(2*pi*f0*x + phi)). Doing
@@ -228,25 +251,43 @@ vtxWaves.animateImages(400, 500, 20);
 % product is the phase difference phi - phi_ref. 
 %
 % The plot below shows this spectrum for one preprocessed frame. The
-% markers are at +f0 and -f0, and the circle is the band-pass filter: the
-% filter has fallen to 1/e at its edge, with a radius set by
-% setDemodulation(filterWidthFrac=...) as a fraction of f0. Background
-% removal (dcSubtraction, on by default) suppresses the central lobe and
-% reduces its contribution to the filtered region. Note the presence of
-% harmonics in the spectrum. Any overlap between the filter and the
-% harmonics (or the DC lobe) will introduce errors into the demodulation
-% process. On the other hand, a filter set too tight around the carrier
-% frequency will not encompass the full lobe which will, again, introduce
-% errors.
+% markers are at +f0 and -f0, and the dashed line is the edge of the
+% band-pass filter, where it has fallen to 1/e. Background removal
+% (dcSubtraction, on by default) suppresses the central lobe and reduces
+% its contribution to the filtered region. Note the presence of harmonics
+% in the spectrum. Any overlap between the filter and the harmonics (or the
+% DC lobe) will introduce errors into the demodulation process. On the
+% other hand, a filter set too tight around the carrier frequency will not
+% encompass the full lobe which will, again, introduce errors.
+%
+% The size of the filter is set in two directions. Slopes across the
+% fringes compress or stretch them and move the carrier lobe toward the DC
+% lobe or the second harmonic, which lie on the line connecting the carrier
+% frequency to the origin at a distance of f0 on either side. The filter
+% radius in this direction, set by filterWidthFrac as a fraction of f0,
+% must therefore stay well below f0. Slopes along the fringes tilt them and
+% move the lobe orthogonal to the line connecting the carrier frequency to
+% the origin, where there are no other lobes. filterAspectRatio sets the
+% radius along the fringes as a multiple of the radius across them, so a
+% value above 1 stretches the filter into an ellipse that catches this
+% sideways spread without reaching the DC lobe or the harmonics. A value of
+% 1 (default) gives a circle.
+%   vtxWaves.setDemodulation(filterWidthFrac=0.5, filterAspectRatio=2)
 
 testFrame = 300;
 img = vtxWaves.getImages(testFrame, testFrame);
-img = img{1};
+img = img(:,:,1);
 refImg = vtxWaves.getRefImage();
 
 f0 = 1/vtxWaves.fringe.period;        % carrier, cycles per computational pixel
 nVec = vtxWaves.fringe.normalVec;
-filterRadius = f0*vtxWaves.demodOpts.filterWidthFrac;
+nUnit = nVec/norm(nVec);                % across the fringes
+tUnit = [-nUnit(2), nUnit(1)];          % along the fringes
+rAcross = f0*vtxWaves.demodOpts.filterWidthFrac;
+rAlong = rAcross*vtxWaves.demodOpts.filterAspectRatio;
+theta = linspace(0, 2*pi, 200);
+filterX = f0*nVec(1) + rAcross*cos(theta)*nUnit(1) + rAlong*sin(theta)*tUnit(1);
+filterY = f0*nVec(2) + rAcross*cos(theta)*nUnit(2) + rAlong*sin(theta)*tUnit(2);
 [ny, nx] = size(img);
 fx = ((0:nx-1) - floor(nx/2))/nx;     % cycles per pixel
 fy = ((0:ny-1) - floor(ny/2))/ny;
@@ -263,8 +304,7 @@ axis image
 axis xy
 hold on
 plot(f0*nVec(1)*[1 -1], f0*nVec(2)*[1 -1], "r+", MarkerSize=8, LineWidth=2)
-theta = linspace(0, 2*pi, 200);
-plot(f0*nVec(1) + filterRadius*cos(theta), f0*nVec(2) + filterRadius*sin(theta), "r--")
+plot(filterX, filterY, "r--")
 hold off
 xlim(4*f0*[-1 1]); ylim(4*f0*[-1 1])
 xlabel("f_x (cycles per pixel)"); ylabel("f_y (cycles per pixel)")
@@ -277,14 +317,12 @@ axis image
 axis xy
 hold on
 plot(f0*nVec(1)*[1 -1], f0*nVec(2)*[1 -1], "r+", MarkerSize=8, LineWidth=2)
-plot(f0*nVec(1) + filterRadius*cos(theta), f0*nVec(2) + filterRadius*sin(theta), "r--")
+plot(filterX, filterY, "r--")
 hold off
 xlim(4*f0*[-1 1]); ylim(4*f0*[-1 1])
 xlabel("f_x (cycles per pixel)"); ylabel("f_y (cycles per pixel)")
 title(sprintf("log_{10} spectrum of frame %d", testFrame))
 colorbar
-
-
 
 %% 7. Fourier versus wavelet demodulation
 % The Fourier method uses a single filter for the whole image. When the
@@ -354,42 +392,56 @@ fprintf("Mean absolute phase difference between Fourier and Wavelet methods: %.3
 % seen at the edges. A slightly larger offset from the unwrap margin in the
 % vertical direction for the output domain would prevent these edge effects
 % leaking into the saved results. Though the wavelet method is slower than
-% Fourier, it is particular useful when the surface slopes are steep or
-% when the images very noisy.
+% Fourier, it is particularly useful when the surface slopes are steep,
+% when the reference carrier wavelength varies over the image or when the
+% images are very noisy.
 
 
 %% 8. Unwrapping and fault detection
 % Demodulation returns the phase wrapped into (-pi, pi]. Unwrapping removes
 % the 2*pi jumps by assuming the true phase changes by less than pi between
 % neighboring pixels, and adding or subtracting 2*pi wherever it jumps by
-% more. The default ("1D") unwraps along one image direction and then the
-% other. It is fast, but a single bad pixel, for example from debris, a
-% bubble or a reflection, can be mistaken for a jump, and the error then
-% runs on as a 2*pi step along the rest of the line.
+% more to bring the difference back down to less than pi. The solver
+% unwraps along one image direction and then the other, which is fast and
+% exact as long as that assumption holds everywhere.
 %
-% The solver checks every frame for such faults. They show up as narrow
-% lines where the phase gradient is far larger than in their surroundings.
-% Faults above a length threshold are recorded, frame by frame, in
-% diagnostics.flaggedRegions as bounding boxes in pixel coordinates of the
-% output arrays. Nothing is changed in the data. The record tells you where
-% to look, or which regions to mask in later analysis.
+% Debris, bubbles, reflections or very steep slopes break this assumption
+% locally. The places where it breaks, called residues, are found by
+% walking around every 2x2 square of pixels and adding up the four phase
+% differences between neighbors, each wrapped into (-pi, pi]. In a
+% well-behaved phase field the sum is zero. At a residue it is +2*pi or
+% -2*pi. A line-by-line unwrapping pass that crosses a residue carries a
+% 2*pi error along the rest of the line.
 %
-% The sensitivity of the detector is set with setFaultDetection. For
-% example, residualFactor sets how far the gradient must exceed its local
-% median to count as a fault, and lengthToFlagPeriods how long a fault must
-% be to be recorded. All lengths are specified as a multiple of the fringe
-% period:
-%   vtxWaves.setFaultDetection(residualFactor=500, lengthToFlagPeriods=0.5);
-%   vtxWaves.setFaultDetection();     % restore the defaults
+% Before unwrapping, the solver links every residue to one of opposite
+% sign, or to the nearest edge of the unwrap region, choosing the links
+% with the smallest total length. Each linked pair spans a rectangle,
+% called a residue box, and a residue linked to an edge spans a box that
+% reaches that edge. Every box is filled with a smooth surface interpolated
+% from the ring of pixels around it, so the line-by-line unwrapping meets
+% no residues. Each pixel inside a box then keeps its measured wrapped
+% phase, plus the multiple of 2*pi that brings it closest to the fill
+% value. If residues are still found after the fill, the solver falls back
+% to a slower two-dimensional algorithm (Herraez et al., Appl. Opt. 41,
+% 2002) that works on the whole frame.
 %
-% With the 2D unwrapping method, a frame whose faults exceed a length
-% threshold is unwrapped again with a slower two-dimensional algorithm that
-% unwraps the most reliable pixels first and so routes around bad ones
-% (Herraez et al., Appl. Opt. 41, 2002). This 2D unwrapping can be the most
-% time consuming part of the entire pipeline for large images. You can
-% switch to it with:
-%   vtxWaves.setUnwrapMethod("2D")
-
+% Inside a box the 2*pi count comes from the fill rather than from the
+% neighboring pixels, so it is less certain than elsewhere. The boxes,
+% padded by flagPaddingPeriods fringe periods on every side and merged
+% where they overlap, are recorded frame by frame in
+% diagnostics.flaggedRegions as [x y width height] in pixel coordinates of
+% the output arrays, so they can be masked in later analysis. The padding
+% is set with
+%   vtxWaves.setFaultDetection(flagPaddingPeriods=2)
+%
+% testFaultDetection shows, for a list of frames, the fringe image, the
+% wrapped phase with its residues and boxes, the unwrapped phase with the
+% flagged regions, and any neighboring pixels still more than pi apart.
+% The left and right arrow keys step between the frames.
+%   vtxWaves.testFaultDetection(501:5:520)
+%
+% Unwrapping can be switched off to inspect the wrapped phase:
+%   vtxWaves.setUnwrapping(false)
 
 %% 9. Correcting the phase
 % Unwrapping only fixes the phase of each pixel relative to its
@@ -408,18 +460,18 @@ fprintf("Mean absolute phase difference between Fourier and Wavelet methods: %.3
 %
 % Spatial correction tracks one fringe peak along a few lines across the
 % image. The shift of that peak from its position in the reference image,
-% divided by the fringe period, gives the true phase at the peak with no
-% 2*pi ambiguity. Given that unwrapping produces a continuous phase field
-% (if successful), a single absolute phase value in the domain is enough to
-% correct the entire phase field. With the spatial method, each frame is
-% corrected on its own and a failure does not propagate. It requires that
-% the tracked peak stays visible and is identified correctly in every
-% frame. Peaks are counted from the edge of the full image
-% (vtxWaves.phaseCorrOpts.startEdge), so the fringes between that edge and
-% the tracked peak must be detected reliably too. By default the solver
-% picks the first peak that lies at least k*lambda pixels inside the output
-% domain, where k is 2.5 by default, and lambda is the fringe period. k can
-% be set with
+% divided by the fringe period and multiplied by a factor of 2*pi, gives
+% the true phase at the peak with no 2*pi ambiguity. Given that unwrapping
+% produces a continuous phase field (if successful), a single absolute
+% phase value in the domain is enough to correct the entire phase field.
+% With the spatial method, each frame is corrected on its own and a failure
+% does not propagate. It requires that the tracked peak stays visible and
+% is identified correctly in every frame. Peaks are counted from the edge
+% of the full image (vtxWaves.phaseCorrOpts.startEdge), so the fringes
+% between that edge and the tracked peak must be detected reliably too. By
+% default the solver picks the first peak that lies at least k*lambda
+% pixels inside the output domain, where k is 2.5 by default, and lambda is
+% the fringe period. k can be set with
 %   setPhaseCorrection(peakClearance=k)
 % To set the tracked fringe peak by hand and change the number of sample
 % points (9 by default), call
@@ -463,13 +515,14 @@ set(gca, 'fontsize', 15)
 
 % The showTrackedPeaks() function shows how the spatial peak detection
 % performs for a range of selected frames and is useful when
-% troubleshooting failed peak detections. The reference line with its
-% detected peaks and the tracked one highlighted, then the same line in a
-% few frames (here every 10th test frame). Check that the highlighted peak
-% is the same physical fringe in every panel. By default the middle
-% correction line is shown. A fourth argument to the function picks another
-% line.
-%       vtxWaves.showTrackedPeaks(testRange(1), testRange(2), 6);
+% troubleshooting failed peak detections. The fringe along the reference
+% line is shown on the left, with the tracked peak highlighted among all
+% detected peaks. The fringe along the same line is then shown for a few
+% frames (here every 6th test frame). Check that the highlighted peak is
+% the same physical fringe in every panel. The middle correction line is
+% displayed by default. Display another line by giving a fourth argument to
+% the function (here the second line):
+%       vtxWaves.showTrackedPeaks(testRange(1), testRange(2), 6, 2);
 
 % Frames where the correction could not be determined reliably are listed
 % in diagnostics.phaseCorrectionFailures and left uncorrected. Note, the
@@ -570,9 +623,6 @@ plotField(nexttile, xOut, yOut, elevCorrected - elevNotCorrected, ...
 
 
 %% 12. Preprocessing options
-% None of the options in this section are needed for this dataset, but
-% they are worth knowing.
-%
 % Frames can be discarded automatically when their mean intensity in the
 % computational domain exceeds a threshold, for example from a laser pulse
 % (when combining with particle image velocimetry). Discarded frames are
@@ -580,23 +630,28 @@ plotField(nexttile, xOut, yOut, elevCorrected - elevNotCorrected, ...
 % discarding of frames:
 %   vtxWaves.setPreprocessing(discardThreshold=2000);  % =[] switches it off
 %
-% Burnt (stuck or hot) camera pixels can be filled from their neighbors
+% Burnt (stuck) camera pixels can be filled from their neighbors
 % before anything else is done. The mask is a logical array the size of
 % the raw, unrectified camera image, true at the burnt pixels:
-%   vtxWaves.setPreprocessing(burntPixelMask=mask, burntPixelInterpMethod="fastLinear");
+%   vtxWaves.setPreprocessing(burntPixelMask=mask, burntPixelWeights=[wRow wCol]);
+% burntPixelWeights sets how strongly a pixel's value is coupled to the
+% pixels above and below (wRow) versus to the left and right (wCol). Only
+% the ratio between wRow and wCol matters here. If the fringes are vertical
+% in the raw, unrectified image, specify wRow >> wCol to bias the
+% interpolation in favor of pixels along the fringe.
 %
 % Background removal (dcSubtraction, on by default) and smoothing of the
 % reference image along the fringes (refImgSmoothing) are switched the
 % same way:
-%   vtxWaves.setPreprocessing(dcSubtraction=true, refImgSmoothing=false);
+%   vtxWaves.setPreprocessing(dcSubtraction=false, refImgSmoothing=true);
 
 
 %% 13. Resolution, memory and streaming
 % Two settings control resolution independently. resizeFactor (section 3)
 % sets the resolution of the computation and so its cost.
-% resizeFactorOutput sets how much the unwrapped phase is downsampled
-% before it is stored, and so the size of everything that comes out of a
-% run. Both are changed with setGeometry:
+% resizeFactorOutput (0.5 by default) sets how much the unwrapped phase is
+% downsampled before it is stored, and so the size of everything that comes
+% out of a run. Both are changed with setGeometry:
 %   vtxWaves.setGeometry(resizeFactor=0.5, resizeFactorOutput=1);
 %
 % The results are held in memory in single precision, one array per
@@ -606,12 +661,12 @@ stackSize = size(vtxWaves.worldCoords.mesh.x);
 fprintf("%.2f GB per stored quantity for %d frames\n", ...
     4*prod(stackSize)*nFrames/1e9, nFrames)
 
-% Long recordings at high resolution can exceed available memory. To avoid
-% this, stream results to disk with enableStreaming(bufferLength), where
-% bufferLength is the maximum number of frames held in memory. Each full
-% buffer is written to the result files in the save folder during the run.
-% The files are opened only while being written, so an interrupted run
-% does not corrupt the files unless it occurs during the write process.
+% Long recordings at high resolution can exceed available memory. Stream
+% results to disk with enableStreaming(bufferLength), where bufferLength is
+% the maximum number of frames held in memory. Each full buffer is written
+% to the result files in the save folder during the run. The files are
+% opened only while being written, so an interrupted run does not corrupt
+% the files unless it occurs during the write process.
 %   vtxWaves.setSaveFolder(resultsFolder);
 %   vtxWaves.enableStreaming(200);   % hold 200 frames in memory
 %   vtxWaves.disableStreaming();     % back to holding everything in memory
@@ -621,17 +676,29 @@ fprintf("%.2f GB per stored quantity for %d frames\n", ...
 
 %% 14. The full run
 % The settings chosen above are restated here, so this section can also be
-% run directly after section 3. Toggle streaming to disk on and aff with
-% the useStreaming switch. This run takes about 6 minutes with the fourier
-% demodulation method and 13 minutes with the wavelet settings below on an
-% Intel Core i9-12900 desktop computer.
+% run directly after section 3. Toggle streaming to disk on and off with
+% the useStreaming switch. 
+% 
+% setParallel(n) processes n frames at the same time, each on a worker of
+% MATLAB's background pool. setParallel(0) reverts to serial processing.
+% The background pool does not need the Parallel Computing Toolbox, but
+% without a license for it the pool has a single worker. With the license
+% it has one worker per physical core, and a larger n is reduced to that
+% number with a warning. Even a single worker can help, since MATLAB then
+% reads the next frames while the worker processes the current one. The
+% results are the same either way, but memory use grows with n, since
+% every worker holds its own frames.
+%
+% With nWorkers = 4 this run takes 33 seconds with Fourier demodulation and
+% 126 s with the wavelet settings below on an Intel Core i9-12900 desktop
+% computer, compared with 65 s and 256 s in serial.
+useStreaming = false;
 
 solveRange = [1 600];
 vtxWaves.setSolveRange(solveRange(1), solveRange(2));
-vtxWaves.setDemodulation(method="fourier");
-% vtxWaves.setDemodulation(method="wavelet", waveletWavelengths=[28 36], ...
-%                          waveletDivisions=10, waveletAngles=-90);
-vtxWaves.setUnwrapMethod("1D");
+% vtxWaves.setDemodulation(method="fourier");
+vtxWaves.setDemodulation(method="wavelet", waveletWavelengths=[28 36], ...
+                         waveletDivisions=10, waveletAngles=-90);
 vtxWaves.setPhaseCorrection(method="spatial");
 vtxWaves.setElevModelPoly(polyCalibFile);
 vtxWaves.setPolyPixelwise(false);
@@ -640,7 +707,9 @@ vtxWaves.setStoredOutputs(elevation=true, phase=true);
 
 vtxWaves.setSaveFolder(resultsFolder);
 
-useStreaming = false;
+nWorkers = 4;       % 0 processes one frame at a time
+vtxWaves.setParallel(nWorkers);
+
 if useStreaming
     vtxWaves.enableStreaming(50);
 else
@@ -649,7 +718,6 @@ end
 
 vtxWaves.solve();
 fprintf("Solved %d frames in %.0f s\n", diff(solveRange) + 1, vtxWaves.diagnostics.solveTime)
-
 
 %% 15. Saving the results
 % writeCase writes everything into <saveFolder>/<caseID>:
@@ -663,7 +731,7 @@ fprintf("Solved %d frames in %.0f s\n", diff(solveRange) + 1, vtxWaves.diagnosti
 %   vtxWaves_log.txt          every setting of the run, in plain text
 %
 % With streaming on, the phase and elevation result files already exist and
-% writeCase() only checks that they are complete before writing the rest
+% writeCase() only checks that they are complete before writing the rest.
 
 vtxWaves.writeCase();
 caseFolder = fullfile(resultsFolder, "vtxWaves");
