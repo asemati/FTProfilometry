@@ -1,5 +1,5 @@
 # FTProfilometry
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24716354.svg)](https://doi.org/10.5281/zenodo.24716354)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24716354.svg)](https://doi.org/10.5281/zenodo.24716355)
 
 FTProfilometry provides `FtpSolver`, a MATLAB class that reconstructs
 surface elevation fields from sequences of fringe-pattern images using
