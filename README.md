@@ -34,7 +34,7 @@ results to disk.
 
 ### Third-party dependencies
 
-- [**LaVision `readimx` library**](https://www.lavision.de/en/downloads/software/matlab_add_ons.php), required only if reading directly from DaVis ``.im7`` or ``.set`` files.
+- [**LaVision readimx library**](https://www.lavision.de/en/downloads/software/matlab_add_ons.php), required only if reading directly from DaVis ``.im7`` or ``.set`` files.
 
 ## Installation
 
