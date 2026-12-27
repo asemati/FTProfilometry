@@ -4482,10 +4482,13 @@ methods (Access = private)
         h5create(path, "/timesteps", numel(timesteps));
         h5write(path, "/timesteps", timesteps(:));
 
+        stats = FtpSolver.defaultStats();
         if quantity == "elevation"
             units = "mm";
+            obj.elevData.stats = stats;
         else
             units = "rad";
+            obj.phaseData.stats = stats;
         end
         h5writeatt(path, dataset, "units", units);
         h5writeatt(path, dataset, "firstTimestep", timesteps(1));
@@ -4493,6 +4496,7 @@ methods (Access = private)
         h5writeatt(path, dataset, "framesWritten", 0);
         h5writeatt(path, dataset, "dimensionOrder", "MATLAB: [row, column, frame]. " + ...
             "Row-major readers such as h5py: [frame, column, row].");
+        obj.writeFieldStats(quantity, stats);
     end
 
     function writeFrames(obj, quantity, frameBlock, firstFrame)
@@ -4503,7 +4507,28 @@ methods (Access = private)
         path = obj.resultFilePath(quantity);
         dataset = "/" + quantity;
         h5write(path, dataset, frameBlock, [1 1 firstFrame], size(frameBlock, 1:3));
+
+        if quantity == "elevation"
+            stats = FtpSolver.addToStats(obj.elevData.stats, frameBlock);
+            obj.elevData.stats = stats;
+        else
+            stats = FtpSolver.addToStats(obj.phaseData.stats, frameBlock);
+            obj.phaseData.stats = stats;
+        end
+        obj.writeFieldStats(quantity, stats);
         h5writeatt(path, dataset, "framesWritten", firstFrame + size(frameBlock, 3) - 1);
+    end
+
+    function writeFieldStats(obj, quantity, stats)
+    % Write the mean and standard deviation in stats to a result file.
+    %   Both are NaN if no valid value has been written.
+        if stats.count == 0
+            stats.mean = NaN;
+        end
+        path = obj.resultFilePath(quantity);
+        dataset = "/" + quantity;
+        h5writeatt(path, dataset, "mean", stats.mean);
+        h5writeatt(path, dataset, "std", sqrt(stats.sumSqDev/stats.count));
     end
 
     function checkResultFile(obj, quantity)
@@ -5068,6 +5093,7 @@ methods (Access = private, Static)
     function output = defaultPhaseData()
         output.stack            = [];
         output.timesteps        = [];   % timestep of each frame in stack
+        output.stats            = FtpSolver.defaultStats();
         output.refComplexCoeffs = [];
         output.bandpassFilter   = [];
         output.fourierPadding   = [0, 0];
@@ -5078,6 +5104,14 @@ methods (Access = private, Static)
     function output = defaultElevData()
         output.stack     = [];
         output.timesteps = [];  % timestep of each frame in stack
+        output.stats     = FtpSolver.defaultStats();
+    end
+
+    function output = defaultStats()
+    % Running statistics of the frames written to a result file.
+        output.count    = 0;    % number of values, without NaN
+        output.mean     = 0;
+        output.sumSqDev = 0;    % sum of squared deviations from the mean
     end
 
     function output = defaultFringe()
@@ -5361,6 +5395,30 @@ methods (Access = private, Static)
             s = sprintf("%d:%d:%d", timesteps(1), step, timesteps(end));
         else
             s = sprintf("%d to %d, irregularly spaced", timesteps(1), timesteps(end));
+        end
+    end
+
+    function stats = addToStats(stats, frames)
+    % Add a block of frames to the running statistics of a field, ignoring NaN.
+    %   The statistics of each frame are merged into stats with the formula
+    %   of Chan, Golub and LeVeque.
+        for k = 1:size(frames, 3)
+            vals = double(reshape(frames(:, :, k), [], 1));
+            invalid = isnan(vals);
+            count = numel(vals) - nnz(invalid);
+            if count == 0
+                continue
+            end
+
+            frameMean = sum(vals, "omitnan")/count;
+            vals = vals - frameMean;
+            vals(invalid) = 0;
+
+            total = stats.count + count;
+            delta = frameMean - stats.mean;
+            stats.sumSqDev = stats.sumSqDev + vals'*vals + delta^2*stats.count*count/total;
+            stats.mean = stats.mean + delta*count/total;
+            stats.count = total;
         end
     end
 

@@ -797,17 +797,17 @@ fprintf("Reloaded case %s: frames %d to %d, %s demodulation\n", vtxWaves.caseID,
 %   vtxWaves.setStoredOutputs(elevation=true, phase=true);
 %   vtxWaves.solve();
 
-%% 19. Reading the results without the solver
-% The result files are meant to be used on their own. Each HDF5 file holds
-% the results as an array of size (rows, columns, frames), with attributes
-% giving its units and its first and last timesteps. The dataset /timesteps
-% holds the timestep of each frame. FtpSolver.readData reads all frames or a
-% selection of them. Note that the frame numbers provided to readData()
-% count from 1 at the start of the file. For example, if timesteps 501:2:599
-% are solved and saved to a file, then the full 50 frames are read with
-% 1:50, not 501:2:599. The third output of readData() gives the timestep of
-% each frame it returns. In Python (h5py), the same array appears with its
-% dimensions in reverse order, [frames, columns, rows].
+%% 19. Reading the results without the solver object
+% Each HDF5 file holds the results as an array of size (rows, columns,
+% frames), with attributes giving its units and its first and last
+% timesteps. The dataset /timesteps holds the timestep of each frame.
+% FtpSolver.readData reads all frames or a subset of them. Note that the
+% frame numbers provided to readData() count from 1 at the start of the
+% file. For example, if timesteps 501:2:599 are solved and saved to a file,
+% then the full 50 frames are read with 1:50, not 501:2:599. The third
+% output of readData() gives the timestep of each frame it returns. In
+% Python (h5py), the same array appears with its dimensions in reverse
+% order, [frames, columns, rows].
 
 elevFile = fullfile(caseFolder, "vtxWaves_elevation.h5");
 fprintf("Units: %s, timesteps %d to %d\n", ...
