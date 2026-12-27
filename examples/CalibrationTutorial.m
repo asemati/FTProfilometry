@@ -23,6 +23,7 @@
 % as NetCDF, together with the camera calibration .xml file.
 
 workDir       = "path/to/workingDirectory"; % folder containing the .nc and .xml files
+
 ncFile        = fullfile(workDir, "imageSet_ProfCalibration.nc");
 camCalibFile  = fullfile(workDir, "CameraPinholeCalibration.xml");
 imageFolder   = fullfile(workDir, "calibImageSet");
@@ -93,7 +94,7 @@ calibCase.setOutputRectFromMargin(0, 0);
 % overlay the domains on the reference image
 calibCase.showDomains();
 % overlay the domains on an animation of the image sequence
-calibCase.animateRectifiedImages(1,nPlanes,2);
+calibCase.animateRectifiedImages(1:nPlanes, 2);
 
 
 %% 5. Phase correction for a calibration
@@ -132,9 +133,9 @@ fprintf("Automatically chosen peak: %d\n", calibCase.phaseCorrOpts.trackedPeakIn
 % on the right. Check that the highlighted peak is the same physical
 % fringe in every panel. If it is not, the planes where it differs will be
 % off by whole multiples of 2*pi. By default the middle correction line is
-% shown, but a fourth argument to the function picks another.
+% shown, but a second argument to the function picks another.
 
-calibCase.showTrackedPeaks(1, nPlanes, 2);
+calibCase.showTrackedPeaks(1:2:nPlanes);
 
 
 %% 6. Demodulation
@@ -155,7 +156,7 @@ calibCase.setDemodulation(method="wavelet", waveletWavelengths=[18 25], ...
 % vary smoothly in space and monotonically with height.
 
 calibCase.solve();
-calibCase.animate(1, nPlanes, 2, quantity="phase", DataAspectRatio=[1 1 2]);    % 2 planes per second
+calibCase.animate(1:nPlanes, 2, quantity="phase", DataAspectRatio=[1 1 2]);    % 2 planes per second
 
 phase = calibCase.probe([0 0], quantity="phase");
 p = polyfit(phase, heightVec, 1);   % fit a line to the phase
@@ -360,7 +361,7 @@ for m = 1:numel(modelNames)
             symbols(m) = "sq";
     end
     checkCase.solve();
-    elev = checkCase.outputSubarray("elevation", 1, nPlanes);
+    elev = checkCase.outputSubarray("elevation", 1:nPlanes);
     err = elev - reshape(heightVec, 1, 1, []);
     rmsError(:, m)  = squeeze(sqrt(mean(err.^2, [1 2], "omitmissing")));
 end

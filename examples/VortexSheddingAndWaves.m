@@ -38,7 +38,7 @@ ncFile          = fullfile(workDir, "imageSet_C10_vortexWaves.nc");
 imageFolder     = fullfile(workDir, "imageSet");
 refFile         = fullfile(workDir, "vtxWaves_refImage.tiff");
 resultsFolder   = fullfile(workDir, "Results");
-
+caseFolder      = fullfile(resultsFolder, "vtxWaves");
 
 %% 2. Converting the dataset to an image sequence
 % FtpSolver reads a recording as a folder of image files (or a single file
@@ -222,10 +222,10 @@ fprintf("Output arrays: %d x %d pixels, covering %.0f x %.0f mm\n", ...
 % resized, cropped to the computational domain, and with the slowly
 % varying background intensity removed (see section 6).
 
-vtxWaves.animateRectifiedImages(400, 500, 20);    % frames 400 to 500 at 20 fps
+vtxWaves.animateRectifiedImages(400:500, 20);    % frames 400 to 500 at 20 fps
 % set the showDomains option to false to remove the domain overlays
-% vtxWaves.animateRectifiedImages(400, 500, 20, showDomains=false);
-vtxWaves.animateImages(400, 500, 20);
+% vtxWaves.animateRectifiedImages(400:500, 20, showDomains=false);
+vtxWaves.animateImages(400:500, 20);
 
 
 %% 6. How demodulation works: the fringe spectrum
@@ -272,10 +272,10 @@ vtxWaves.animateImages(400, 500, 20);
 % value above 1 stretches the filter into an ellipse that catches this
 % sideways spread without reaching the DC lobe or the harmonics. A value of
 % 1 (default) gives a circle.
-%   vtxWaves.setDemodulation(filterWidthFrac=0.5, filterAspectRatio=2)
+%   vtxWaves.setDemodulation(filterWidthFrac=0.4, filterAspectRatio=2)
 
 testFrame = 300;
-img = vtxWaves.getImages(testFrame, testFrame);
+img = vtxWaves.getImages(testFrame);
 img = img(:,:,1);
 refImg = vtxWaves.getRefImage();
 
@@ -355,25 +355,25 @@ colorbar
 fprintf("Reference fringe period: %.1f RAW pixels\n", vtxWaves.fringe.periodOrg)
 
 testFrame = 501;
-testRange = [501 520];      % frames used for the comparisons that follow
-vtxWaves.setSolveRange(testRange(1), testRange(2));
+testFrames = 501:520;       % frames used for the comparisons that follow
+vtxWaves.setTimesteps(testFrames);
 vtxWaves.setStoredOutputs(elevation=false, phase=true);
 
 vtxWaves.setDemodulation(method="fourier");
 vtxWaves.solve();
-phaseFourier = vtxWaves.outputSubarray("phase", testRange(1), testRange(2));
+phaseFourier = vtxWaves.outputSubarray("phase", testFrames);
 timeFourier = vtxWaves.diagnostics.solveTime;
 
 vtxWaves.setDemodulation(method="wavelet", waveletWavelengths=[28 36], ...
                          waveletDivisions=10, waveletAngles=-90);
 vtxWaves.solve();
-phaseWavelet = vtxWaves.outputSubarray("phase", testRange(1), testRange(2));
+phaseWavelet = vtxWaves.outputSubarray("phase", testFrames);
 timeWavelet = vtxWaves.diagnostics.solveTime;
 
 fprintf("Fourier: %.2f s per frame, wavelet: %.2f s per frame\n", ...
-    timeFourier/diff(testRange + [0 1]), timeWavelet/diff(testRange + [0 1]))
+    timeFourier/numel(testFrames), timeWavelet/numel(testFrames))
 
-k = testFrame - testRange(1) + 1;
+k = find(testFrames == testFrame);
 phaseDiff = phaseWavelet(:,:,k) - phaseFourier(:,:,k);
 
 figure('Units', 'normalized', 'Position', [0.1 0.45 0.82 0.37])
@@ -484,25 +484,24 @@ fprintf("Mean absolute phase difference between Fourier and Wavelet methods: %.3
 % phase correction, becomes the reference for all that follow. In contrast,
 % the spatial method performs correctly throughout.
 
-testRange = [522 555]; 
-vtxWaves.setSolveRange(testRange(1), testRange(2));
+testFrames = 522:555;
+vtxWaves.setTimesteps(testFrames);
 vtxWaves.setDemodulation(method="fourier");
 
 vtxWaves.setPhaseCorrection(method="none");
 vtxWaves.solve();
-phaseNone = vtxWaves.outputSubarray("phase", testRange(1), testRange(2));
+phaseNone = vtxWaves.outputSubarray("phase", testFrames);
 
 vtxWaves.setPhaseCorrection(method="temporal");
 vtxWaves.solve();
-phaseTemporal = vtxWaves.outputSubarray("phase", testRange(1), testRange(2));
+phaseTemporal = vtxWaves.outputSubarray("phase", testFrames);
 
 vtxWaves.setPhaseCorrection(method="spatial");
 vtxWaves.solve();
-phaseSpatial = vtxWaves.outputSubarray("phase", testRange(1), testRange(2));
+phaseSpatial = vtxWaves.outputSubarray("phase", testFrames);
 fprintf("Tracked peak: %d, counted from the %s edge\n", ...
     vtxWaves.phaseCorrOpts.trackedPeakInd, vtxWaves.phaseCorrOpts.startEdge)
 
-testFrames = testRange(1):testRange(2);
 figure
 plot(testFrames, squeeze(mean(phaseNone, [1 2])), "o-", ...
      testFrames, squeeze(mean(phaseTemporal,  [1 2])), "x-", ...
@@ -520,9 +519,9 @@ set(gca, 'fontsize', 15)
 % detected peaks. The fringe along the same line is then shown for a few
 % frames (here every 6th test frame). Check that the highlighted peak is
 % the same physical fringe in every panel. The middle correction line is
-% displayed by default. Display another line by giving a fourth argument to
+% displayed by default. Display another line by giving a second argument to
 % the function (here the second line):
-%       vtxWaves.showTrackedPeaks(testRange(1), testRange(2), 6, 2);
+%       vtxWaves.showTrackedPeaks(testFrames(1:6:end), 2);
 
 % Frames where the correction could not be determined reliably are listed
 % in diagnostics.phaseCorrectionFailures and left uncorrected. Note, the
@@ -551,7 +550,7 @@ fprintf("Spatial phase correction failed in %d test frames\n", numel(failures))
 % follow show the difference: the pixelwise model leaves the uncalibrated
 % part of the domain empty.
 
-testRange = [150, 150];
+testFrame = 150;
 calib = load(polyCalibFile);
 inCalib = ~isnan(calib.coeffMatOrg(:,:,end));
 [rr, cc] = find(inCalib);
@@ -565,15 +564,15 @@ title("Calibrated region (yellow)")
 
 vtxWaves.setElevModelPoly(polyCalibFile);
 vtxWaves.setStoredOutputs(elevation=true, phase=false);
-vtxWaves.setSolveRange(testRange(1), testRange(2));
+vtxWaves.setTimesteps(testFrame);
 
 vtxWaves.setPolyPixelwise(true);
 vtxWaves.solve();
-elevPixelwise = vtxWaves.outputSubarray("elevation", testRange(1), testRange(2));
+elevPixelwise = vtxWaves.outputSubarray("elevation", testFrame);
 
 vtxWaves.setPolyPixelwise(false);
 vtxWaves.solve();
-elevSmoothed = vtxWaves.outputSubarray("elevation", testRange(1), testRange(2));
+elevSmoothed = vtxWaves.outputSubarray("elevation", testFrame);
 
 figure('Units', 'normalized', 'Position', [0.2 0.4 0.6 0.45])
 tiledlayout(1, 2)
@@ -602,18 +601,18 @@ plotField(nexttile, xOut, yOut, elevSmoothed,  ...
 % minimal.
 
 testFrame = 500;
-vtxWaves.setSolveRange(testFrame, testFrame);
+vtxWaves.setTimesteps(testFrame);
 
 vtxWaves.setParallaxCorrection(false);
 vtxWaves.setDemodulation(method="wavelet");
 vtxWaves.setStoredOutputs(elevation=true, phase=false);
 
 vtxWaves.solve();
-elevNotCorrected = vtxWaves.outputSubarray("elevation", testFrame, testFrame);
+elevNotCorrected = vtxWaves.outputSubarray("elevation", testFrame);
 
 vtxWaves.setParallaxCorrection(true);
 vtxWaves.solve();
-elevCorrected = vtxWaves.outputSubarray("elevation", testFrame, testFrame);
+elevCorrected = vtxWaves.outputSubarray("elevation", testFrame);
 
 figure('Units', 'normalized', 'Position', [0.2 0.4 0.6 0.45])
 tiledlayout(1, 2)
@@ -694,11 +693,11 @@ fprintf("%.2f GB per stored quantity for %d frames\n", ...
 % computer, compared with 65 s and 256 s in serial.
 useStreaming = false;
 
-solveRange = [1 600];
-vtxWaves.setSolveRange(solveRange(1), solveRange(2));
-% vtxWaves.setDemodulation(method="fourier");
-vtxWaves.setDemodulation(method="wavelet", waveletWavelengths=[28 36], ...
-                         waveletDivisions=10, waveletAngles=-90);
+timesteps = 1:600;
+vtxWaves.setTimesteps(timesteps);
+vtxWaves.setDemodulation(method="fourier", filterWidthFrac=0.4, filterAspectRatio=1);
+% vtxWaves.setDemodulation(method="wavelet", waveletWavelengths=[28 36], ...
+%                          waveletDivisions=10, waveletAngles=-90);
 vtxWaves.setPhaseCorrection(method="spatial");
 vtxWaves.setElevModelPoly(polyCalibFile);
 vtxWaves.setPolyPixelwise(false);
@@ -717,7 +716,7 @@ else
 end
 
 vtxWaves.solve();
-fprintf("Solved %d frames in %.0f s\n", diff(solveRange) + 1, vtxWaves.diagnostics.solveTime)
+fprintf("Solved %d frames in %.0f s\n", numel(timesteps), vtxWaves.diagnostics.solveTime)
 
 %% 15. Saving the results
 % writeCase writes everything into <saveFolder>/<caseID>:
@@ -734,7 +733,6 @@ fprintf("Solved %d frames in %.0f s\n", diff(solveRange) + 1, vtxWaves.diagnosti
 % writeCase() only checks that they are complete before writing the rest.
 
 vtxWaves.writeCase();
-caseFolder = fullfile(resultsFolder, "vtxWaves");
 type(fullfile(caseFolder, "vtxWaves_log.txt"))
 
 
@@ -747,8 +745,8 @@ type(fullfile(caseFolder, "vtxWaves_log.txt"))
 % display only. subtractMean=true would remove the time-averaged surface
 % and show only the fluctuations. If the run was streamed, use the data
 % option of section 19 instead, since only the last buffer is in memory.
-nFrames = diff(vtxWaves.procOpts.solveRange) + 1;
-vtxWaves.animate(1, nFrames, 15, camFPS=frameRate, lightPosition=[1 1 5], ...
+% The first argument lists the timesteps to show, [] for all in memory.
+vtxWaves.animate([], 15, camFPS=frameRate, lightPosition=[1 1 5], ...
                  DataAspectRatio=[10 10 1], smoothing=true);
 
 % probe extracts the time series at a point given in world coordinates.
@@ -760,7 +758,7 @@ probePoint = [mean(xOut, "all"), mean(yOut, "all")];
 etaPoint = vtxWaves.probe(probePoint);
 etaPatch = vtxWaves.probe(probePoint, patchSize=30, shape="circle", operation="mean");
 
-t = frameTimes(1:nFrames);
+t = frameTimes(vtxWaves.elevData.timesteps);
 figure
 plot(t, etaPoint, t, etaPatch)
 xlabel("t (s)"); ylabel("\eta (mm)")
@@ -776,7 +774,7 @@ set(gca, 'fontsize', 15)
 % better but takes considerably longer.
 
 animationFPS = 15;
-vtxWaves.exportVideo(1, nFrames, animationFPS, saveAddr=caseFolder, fast=true, ...
+vtxWaves.exportVideo([], animationFPS, saveAddr=caseFolder, fast=true, ...
                      camFPS=frameRate, DataAspectRatio=[5 5 1], smoothing=true);
 
 
@@ -790,44 +788,46 @@ clear vtxWaves
 saved = load(fullfile(caseFolder, "vtxWaves.mat"));
 vtxWaves = saved.vtxWaves;
 fprintf("Reloaded case %s: frames %d to %d, %s demodulation\n", vtxWaves.caseID, ...
-    vtxWaves.procOpts.solveRange, vtxWaves.demodOpts.method)
+    vtxWaves.procOpts.timesteps([1 end]), vtxWaves.demodOpts.method)
 
-% For example, to solve a different stretch of frames at full output
-% resolution and also keep the phase:
-%   vtxWaves.setSolveRange(100, 200);
+% For example, to solve every other frame of a different stretch at full
+% output resolution and also keep the phase:
+%   vtxWaves.setTimesteps(100:2:200);
 %   vtxWaves.setGeometry(resizeFactorOutput=1);
 %   vtxWaves.setStoredOutputs(elevation=true, phase=true);
 %   vtxWaves.solve();
 
 %% 19. Reading the results without the solver
 % The result files are meant to be used on their own. Each HDF5 file holds
-% one dataset of size (rows, columns, frames) with attributes giving its
-% units and the dataset frame number of its first frame. FtpSolver.readData
-% reads all frames or a range of them. Note that the frame numbers provided
-% to readData() count from 1 at the start of the file. For example, if
-% solveRange is set to [501 600] and the results are saved to a file, then
-% the firstFrame and lastFrame arguments given to readData() to read the
-% full 100 frames are (1, 100), not (501, 600). In Python (h5py), the same
-% dataset appears with its dimensions in reverse order, [frames, columns,
-% rows].
+% the results as an array of size (rows, columns, frames), with attributes
+% giving its units and its first and last timesteps. The dataset /timesteps
+% holds the timestep of each frame. FtpSolver.readData reads all frames or a
+% selection of them. Note that the frame numbers provided to readData()
+% count from 1 at the start of the file. For example, if timesteps 501:2:599
+% are solved and saved to a file, then the full 50 frames are read with
+% 1:50, not 501:2:599. The third output of readData() gives the timestep of
+% each frame it returns. In Python (h5py), the same array appears with its
+% dimensions in reverse order, [frames, columns, rows].
 
 elevFile = fullfile(caseFolder, "vtxWaves_elevation.h5");
-fprintf("Units: %s, first frame of the file is dataset frame %d\n", ...
+fprintf("Units: %s, timesteps %d to %d\n", ...
     h5readatt(elevFile, "/elevation", "units"), ...
-    h5readatt(elevFile, "/elevation", "firstTimestep"))
+    h5readatt(elevFile, "/elevation", "firstTimestep"), ...
+    h5readatt(elevFile, "/elevation", "lastTimestep"))
 
-[eta, fullSize] = FtpSolver.readData(elevFile, 1, diff(solveRange) + 1);
+[eta, fullSize, fileTimesteps] = FtpSolver.readData(elevFile);
 fprintf("The file holds %d x %d x %d values\n", fullSize)
+fprintf("Frame 10 of the file is timestep %d\n", fileTimesteps(10))
 
 mesh = load(fullfile(caseFolder, "coordinateMesh.mat"));    % xMesh, yMesh
 diagnosticsFile = load(fullfile(caseFolder, "vtxWaves_diagnostics.mat"));
 
 % animate also accepts data from outside the object in the form of a cell
 % array containing the data and, optionally, its coordinates.
-vtxWaves.animate(1, 150, 15, data={eta, mesh.xMesh, mesh.yMesh}, ...
+vtxWaves.animate(1:150, 15, data={eta, mesh.xMesh, mesh.yMesh}, ...
     camFPS=frameRate, DataAspectRatio=[10 10 1]);
 % without the coordinate arrays
-%       vtxWaves.animate(1, 100, 15, data={eta}, camFPS=frameRate, DataAspectRatio=[10 10 1]);
+%       vtxWaves.animate(1:100, 15, data={eta}, camFPS=frameRate, DataAspectRatio=[10 10 1]);
 
 %% Local helper functions
 

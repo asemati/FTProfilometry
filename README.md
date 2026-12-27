@@ -56,11 +56,11 @@ demoCase = FtpSolver("demoCase", ...              % case ID must be a valid MATL
     compRect      = [100 100 1000 600] ...        % computational domain (X, Y, Width, Height)
     );    
 
-demoCase.setSolveRange(1,100);             % set solve range from frame 1 to 100
+demoCase.setTimesteps(1:100);         % process frames 1 to 100
 demoCase.setElevModelTakeda(cameraHeight, cameraProjectorSeparation);
 demoCase.setSaveFolder("path/to/output");
-demoCase.solve();                     % run the full FTP pipeline over the solve range
-demoCase.animate(1, 100, 10);         % animate timesteps 1–100 at 10 fps
+demoCase.solve();                     % run the full FTP pipeline over the chosen timesteps
+demoCase.animate(1:100, 10);          % animate timesteps 1–100 at 10 fps
 demoCase.writeCase();
 ```
 
@@ -121,7 +121,7 @@ The calibration is built from a stack of reference planes at known heights (`hei
 |---------------------------------------|-----------------------------------------------------|
 | `drawCompDomain`                      | Interactively define the computational domain.        |
 | `calibrateTakeda` / `calibratePoly`   | Calibrate the phase-to-height model.                  |
-| `setSolveRange`                       | Restrict processing to a sub-range of frames.         |
+| `setTimesteps`                        | Choose the frames to process, e.g. `1:2:100`. `setSolveRange(first, last)` selects a contiguous range.|
 | `showTrackedPeaks`                    | Show the peaks tracked by the spatial phase correction.|
 | `enableStreaming`                     | Keep at most `bufferLength` frames in memory and stream the results to disk during the run.|
 | `setParallel`                         | Process frames in parallel.                           |
@@ -137,10 +137,23 @@ The calibration is built from a stack of reference planes at known heights (`hei
 
 `writeCase()` writes results as HDF5 (`*_elevation.h5` and `*_phase.h5`) files.
 Use the helper function `FtpSolver.readData(filepath)` to read them back
-into MATLAB. The class object itself, minus the surface and phase data, is
-written to a `.mat` file. Coordinate arrays and diagnostics are written to
-separate `.mat` files and a log file is produced which contains the
-settings used by the solver.
+into MATLAB:
+
+```matlab
+[elev, fullSize, timesteps] = FtpSolver.readData(filePath);               % every frame
+[elev, ~, timesteps] = FtpSolver.readData(filePath, [1:50, 80, 95:100]);  % selected frames
+```
+
+The frames to read can be any ascending list, counted from 1 at the start of
+the file. If timesteps `501:2:599` were solved, frame 2 of the file is timestep
+503. `timesteps` holds the timestep of each frame in `elev`, and `fullSize` is
+the size of the whole array in the file. Outside MATLAB, the timesteps can be
+read from the `/timesteps` dataset in each file.
+
+The class object itself, minus the surface and phase data, is written to a
+`.mat` file. Coordinate arrays and diagnostics are written to separate `.mat`
+files and a log file is produced which contains the settings used by the
+solver.
 
 ## Citation
 This implementation is based on the FTP method described in:

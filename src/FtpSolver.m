@@ -18,10 +18,11 @@ classdef FtpSolver < handle
 %     profCase.drawCompDomain();
 %     profCase.setSaveFolder("path/to/results");
 %     profCase.solve();
-%     profCase.animate(1, 100, framesPerSecond);
+%     profCase.animate(1:100, framesPerSecond);
 %     profCase.writeCase();
 %
 %   KEY METHODS
+%     setTimesteps      - Choose the timesteps to process
 %     solve             - Run the full processing pipeline
 %     setParallel       - Process frames in parallel
 %     drawCompDomain    - Interactively define the computational domain
@@ -238,8 +239,25 @@ methods (Access = public)
         end
     end
 
+    function setTimesteps(obj, timesteps)
+    % Set the timesteps processed by solve().
+    %   setTimesteps(1:2:100)
+    %   setTimesteps([1:50, 80, 95:100])
+    %   Call without arguments to process all available images.
+    %   timesteps - unique, ascending frame indices of the dataset. The
+    %               gaps can have any size, but temporal phase correction
+    %               can fail if the phase changes too much from one
+    %               timestep to the next.
+        arguments
+            obj
+            timesteps (1,:) double {mustBeInteger, mustBePositive} = 1:obj.source.fullRange(2)
+        end
+        FtpSolver.checkTimesteps(timesteps, obj.source.fullRange(2));
+        obj.procOpts.timesteps = timesteps;
+    end
+
     function setSolveRange(obj, r1, r2)
-    % Set the frame range processed by solve().
+    % Process every frame from r1 to r2. Same as setTimesteps(r1:r2).
     % Call without arguments to process all available images.
     %   Inputs:
     %           r1 - first frame
@@ -249,11 +267,7 @@ methods (Access = public)
             r1 (1,1) double {mustBeInteger, mustBePositive} = obj.source.fullRange(1)
             r2 (1,1) double {mustBeInteger, mustBePositive} = obj.source.fullRange(2);
         end
-
-        if r2 > obj.source.fullRange(2) || r1 > r2
-            error("Invalid input. Available data range is [1 %g]", obj.source.fullRange(2));
-        end
-        obj.procOpts.solveRange = [r1 r2];
+        obj.setTimesteps(r1:r2);
     end
 
     function setGeometry(obj, opts)
@@ -446,7 +460,7 @@ methods (Access = public)
 
     function setDemodulation(obj, opts)
     % Set the demodulation method and its parameters.
-    %   setDemodulation(method="fourier", filterWidthFrac=0.5, filterAspectRatio=2)
+    %   setDemodulation(method="fourier", filterWidthFrac=0.4, filterAspectRatio=2)
     %   setDemodulation(method="wavelet", waveletWavelengths=[10 16], ...
     %                   waveletDivisions=20, waveletAngles=0)
     %   Options not named keep their current setting.
@@ -551,8 +565,8 @@ methods (Access = public)
     %   Options not named keep their current setting.
     %   method - "temporal" (default): match each frame's phase to the
     %               previous frame. Fails if the acquisition frequency is
-    %               too low. A failure at a single timestep propagates to
-    %               the end.
+    %               too low or the gaps between timesteps are too large. A
+    %               failure at a single timestep propagates to the end.
     %            "spatial": track a fringe peak on the correction lines and
     %               compare it to the same peak in the reference image.
     %               Requires the tracked peak to remain visible throughout
@@ -963,12 +977,12 @@ end
 %% ----------- Solve, results and saving -----------
 methods (Access = public)
     function solve(obj)
-    % Run the full processing pipeline over solveRange.
+    % Run the full processing pipeline over procOpts.timesteps.
        % Prepares the reference image, then for every frame: load,
        % preprocess, demodulate, unwrap, phase-correct, convert to
        % elevation and store. Frames flagged as invalid are stored as NaN.
        % With streaming on, the result files are created in the save folder
-       % at the start, and each buffer in written to the result files as
+       % at the start, and each buffer is written to the result files as
        % soon as it is full.
 
         t0 = tic();
@@ -987,9 +1001,9 @@ methods (Access = public)
     %     <caseID>_elevation.h5     - surface elevation (mm), if stored
     %     <caseID>_phase.h5         - phase (rad), if stored
     %     coordinateMesh.mat        - xMesh, yMesh (mm) of the result arrays
-    %     <caseID>_diagnostics.mat  - possible unwrapping faults (flagged
-    %                                 regions, per frame) and frames where
-    %                                 phase correction failed
+    %     <caseID>_diagnostics.mat  - timesteps solved, possible unwrapping
+    %                                 faults (flagged regions, per frame)
+    %                                 and frames where phase correction failed
     %     <caseID>_log.txt          - solver settings and run summary
     %     <caseID>.mat              - the FtpSolver object, without data
     %   With streaming on, the .h5 files are written during the run and are
@@ -1005,17 +1019,16 @@ methods (Access = public)
         % with streaming on, the result files are written during solve()
         % and are only checked here
         % otherwise the whole run is in memory and is written now
-        solveRange = obj.procOpts.solveRange;
         for quantity = obj.storedQuantities()
             if obj.outputConfig.streaming
                 obj.checkResultFile(quantity);
             else
-                frames = obj.outputSubarray(quantity, solveRange(1), solveRange(2));
+                [frames, timesteps] = obj.outputSubarray(quantity);
                 if isempty(frames)
                     warning("No %s data in memory. Run solve() first.", quantity)
                     continue
                 end
-                obj.createResultFile(quantity, size(frames, 1:3));
+                obj.createResultFile(quantity, size(frames, [1 2]), timesteps);
                 obj.writeFrames(quantity, frames, 1);
             end
         end
@@ -1053,25 +1066,40 @@ methods (Access = public)
         end
     end
 
-    function arr = outputSubarray(obj, quantity, firstTimestep, lastTimestep)
-        % OUTPUT-frame subarray of the elevation or phase stack; [] if not stored.
+    function [arr, timesteps] = outputSubarray(obj, quantity, timesteps)
+        % Returns the OUTPUT-frame subarray of the elevation or phase stack.
+        %   When the 'timesteps' argument is not provided or is passed in
+        %   as empty, this function returns results for every stored
+        %   timestep. These timesteps are returned as the second output.
         arguments
             obj
-            quantity      (1,1) string {mustBeMember(quantity, ["elevation", "phase"])}
-            firstTimestep (1,1) double {mustBeInteger, mustBePositive}
-            lastTimestep  (1,1) double {mustBeInteger, mustBePositive}
+            quantity  (1,1) string {mustBeMember(quantity, ["elevation", "phase"])}
+            timesteps (1,:) double {mustBeInteger, mustBePositive} = []
         end
 
-        solveRange = obj.procOpts.solveRange;
+        if quantity == "elevation"
+            stored = obj.elevData;
+        else
+            stored = obj.phaseData;
+        end
+        if isempty(stored.stack)
+            arr = [];
+            return
+        end
+        if isempty(timesteps)
+            timesteps = stored.timesteps;
+        end
+
+        FtpSolver.checkTimesteps(timesteps, obj.source.fullRange(2));
+        [inMemory, stackInds] = ismember(timesteps, stored.timesteps);
+        if ~all(inMemory)
+            error("FtpSolver:notInMemory", ...
+                "Timestep %d is not in memory, which holds timesteps %s.", ...
+                timesteps(find(~inMemory, 1)), FtpSolver.timestepText(stored.timesteps))
+        end
+
         [rowInds, colInds] = obj.outputInds();
-        tRange = firstTimestep - solveRange(1) + 1:lastTimestep - solveRange(1) + 1;
-
-        arr = [];
-        if quantity == "elevation" && ~isempty(obj.elevData.stack)
-            arr = obj.elevData.stack(rowInds, colInds, tRange);
-        elseif quantity == "phase" && ~isempty(obj.phaseData.stack)
-            arr = obj.phaseData.stack(rowInds, colInds, tRange);
-        end
+        arr = stored.stack(rowInds, colInds, stackInds);
     end
 
     function [xMesh, yMesh] = outputCoordinates(obj)
@@ -1189,65 +1217,59 @@ methods (Access = public)
         refImage = obj.imgData.ref;
     end
 
-    function imgArr = getImages(obj, firstTimestep, lastTimestep)
+    function imgArr = getImages(obj, timesteps)
     % Rectify, preprocess and return the image sequence as a 3D array.
         arguments
             obj
-            firstTimestep (1,1) double = obj.procOpts.solveRange(1)
-            lastTimestep (1,1) double = obj.procOpts.solveRange(2)
+            timesteps (1,:) double {mustBeInteger, mustBePositive} = obj.procOpts.timesteps
         end
+        FtpSolver.checkTimesteps(timesteps, obj.source.fullRange(2));
 
-        Nt = lastTimestep - firstTimestep + 1;
-        img = FtpSolver.preprocessFrame(obj, obj.readImage(firstTimestep));
+        Nt = numel(timesteps);
+        img = FtpSolver.preprocessFrame(obj, obj.readImage(timesteps(1)));
         [Ny, Nx] = size(img);
         imgArr = zeros(Ny, Nx, Nt);
         imgArr(:,:,1) = img;
 
-        for timestep = firstTimestep + 1:lastTimestep
-            img = FtpSolver.preprocessFrame(obj, obj.readImage(timestep));
-            imgArr(:,:,timestep - firstTimestep + 1) = img;
+        for i = 2:Nt
+            imgArr(:,:,i) = FtpSolver.preprocessFrame(obj, obj.readImage(timesteps(i)));
         end
     end
 
-    function imgArr = getRectifiedImages(obj, firstTimestep, lastTimestep)
+    function imgArr = getRectifiedImages(obj, timesteps)
     % Rectify and return the image sequence as a 3D array without preprocessing.
         arguments
             obj
-            firstTimestep (1,1) double = obj.procOpts.solveRange(1)
-            lastTimestep (1,1) double = obj.procOpts.solveRange(2)
+            timesteps (1,:) double {mustBeInteger, mustBePositive} = obj.procOpts.timesteps
         end
+        FtpSolver.checkTimesteps(timesteps, obj.source.fullRange(2));
 
-        img = obj.readImage(firstTimestep);
-        img = FtpSolver.rectifyFrame(obj, img);
-
+        Nt = numel(timesteps);
+        img = FtpSolver.rectifyFrame(obj, obj.readImage(timesteps(1)));
         [Ny, Nx] = size(img);
-        Nt = lastTimestep - firstTimestep + 1;
         imgArr = zeros(Ny, Nx, Nt);
         imgArr(:,:,1) = img;
 
-        for timestep = firstTimestep + 1:lastTimestep
-            img = obj.readImage(timestep);
-            img = FtpSolver.rectifyFrame(obj, img);
-            imgArr(:,:,timestep - firstTimestep + 1) = img;
+        for i = 2:Nt
+            imgArr(:,:,i) = FtpSolver.rectifyFrame(obj, obj.readImage(timesteps(i)));
         end
     end
 end
 
 methods (Access = public, Static)
-    function [data, fullSize] = readData(path, firstFrame, lastFrame)
+    function [data, fullSize, timesteps] = readData(path, frames)
     % Read elevation or phase frames from a result file written by writeCase.
     %   data = FtpSolver.readData(path) reads every frame.
-    %   data = FtpSolver.readData(path, firstFrame, lastFrame) reads
-    %   frames firstFrame to lastFrame, counted from 1 at the start of the
-    %   file. The file's firstTimestep attribute gives the dataset frame
-    %   index of frame 1. Called without a path, it asks for the file.
+    %   data = FtpSolver.readData(path, 1:2:100) reads the given frames,
+    %   counted from 1 at the start of the file. They must be unique and
+    %   ascending. Called without a path, it asks for the file.
     %   Outputs:
-    %       data     - [rows x cols x frames] single array
-    %       fullSize - size of the whole array in the file
+    %       data      - [rows x cols x frames] single-precision array
+    %       fullSize  - size of the whole array in the file
+    %       timesteps - timestep of each frame in data
         arguments
-            path        {mustBeTextScalar} = ""
-            firstFrame  (1,1) double {mustBeInteger, mustBePositive} = 1
-            lastFrame   double {mustBeScalarOrEmpty, mustBeInteger, mustBePositive} = []
+            path    {mustBeTextScalar} = ""
+            frames  (1,:) double {mustBeInteger, mustBePositive} = []
         end
 
         if strlength(path) == 0
@@ -1255,40 +1277,66 @@ methods (Access = public, Static)
             if isequal(file, 0)
                 data = [];
                 fullSize = [];
+                timesteps = [];
                 return
             end
             path = fullfile(folder, file);
         end
 
-        info = h5info(path);
-        if numel(info.Datasets) ~= 1
+        info = h5info(path).Datasets;
+        isTimesteps = arrayfun(@(d) d.Name == "timesteps", info);
+        info = info(~isTimesteps);
+        if numel(info) ~= 1
             error("readData: %s is not an FtpSolver result file " + ...
-                "(expected one dataset, found %d).", path, numel(info.Datasets))
+                "(expected one data array, found %d).", path, numel(info))
         end
-        dataset = "/" + info.Datasets.Name;
-        fullSize = info.Datasets.Dataspace.Size;
+        dataset = "/" + info.Name;
+        fullSize = info.Dataspace.Size;
         fullSize(end + 1:3) = 1;
 
-        if isempty(lastFrame)
-            lastFrame = fullSize(3);
+        if isempty(frames)
+            frames = 1:fullSize(3);
         end
-        if firstFrame > lastFrame || lastFrame > fullSize(3)
-            error("readData: requested frames %d to %d, but the file " + ...
-                "holds frames 1 to %d.", firstFrame, lastFrame, fullSize(3))
-        end
+        FtpSolver.checkTimesteps(frames, fullSize(3));
 
         % frames after framesWritten were never filled (interrupted run)
-        attrNames = string({info.Datasets.Attributes.Name});
+        attrNames = string({info.Attributes.Name});
         if any(attrNames == "framesWritten")
             framesWritten = h5readatt(path, dataset, "framesWritten");
-            if lastFrame > framesWritten
+            if frames(end) > framesWritten
                 warning("readData: %s holds only %d written frames; " + ...
                     "later frames read as 0.", path, framesWritten)
             end
         end
 
-        data = h5read(path, dataset, [1 1 firstFrame], ...
-            [fullSize(1:2), lastFrame - firstFrame + 1]);
+        if any(isTimesteps)
+            timesteps = h5read(path, "/timesteps")';
+            timesteps = timesteps(frames);
+        elseif any(attrNames == "firstTimestep")
+            % older result files hold consecutive timesteps and record only the first
+            timesteps = h5readatt(path, dataset, "firstTimestep") + frames - 1;
+        else
+            timesteps = [];
+        end
+
+        gaps = diff(frames);
+        stride = max([1, gaps]);
+        if all(gaps == stride)
+            data = h5read(path, dataset, [1 1 frames(1)], ...
+                [fullSize(1:2), numel(frames)], [1 1 stride]);
+        else
+            % h5read takes only evenly spaced frames, so each run of
+            % consecutive frames is read separately
+            runStarts = [1, find(gaps > 1) + 1];
+            runEnds = [runStarts(2:end) - 1, numel(frames)];
+            firstValue = h5read(path, dataset, [1 1 1], [1 1 1]);   % for its class
+            data = zeros([fullSize(1:2), numel(frames)], "like", firstValue);
+            for i = 1:numel(runStarts)
+                inds = runStarts(i):runEnds(i);
+                data(:, :, inds) = h5read(path, dataset, ...
+                    [1 1 frames(inds(1))], [fullSize(1:2), numel(inds)]);
+            end
+        end
     end
 
     function writeData(path, data, opts)
@@ -1373,6 +1421,16 @@ methods (Access = public, Static)
             newObj.outputConfig     = fileObj.outputConfig;
             newObj.diagnostics      = fileObj.diagnostics;
 
+            % older files hold the first and last timestep only
+            if isfield(newObj.procOpts, 'solveRange')
+                solveRange = newObj.procOpts.solveRange;
+                newObj.procOpts = rmfield(newObj.procOpts, 'solveRange');
+                newObj.procOpts.timesteps = solveRange(1):solveRange(2);
+            end
+            if ~isfield(newObj.diagnostics, 'timesteps')
+                newObj.diagnostics.timesteps = newObj.procOpts.timesteps;
+            end
+
             % precomputed data that saveobj leaves out
             if ~isempty(newObj.procOpts.burntPixelMask)
                 newObj.prepBurntPixelInterp();
@@ -1394,18 +1452,17 @@ methods (Access = public)
         obj.overlayDomainRectangles(imHndl.Parent)
     end
 
-    function showTrackedPeaks(obj, firstTimestep, lastTimestep, frameSkip, lineNum)
+    function showTrackedPeaks(obj, timesteps, lineNum)
     % Diagnostic plot of phase-correction peak detection.
     %  Shows the reference line with its detected peaks and the tracked
     %  peak highlighted, then the same line in the requested images.
         arguments
             obj
-            firstTimestep (1,1) double {mustBeInteger, mustBePositive}
-            lastTimestep  (1,1) double {mustBeInteger, mustBePositive}
-            frameSkip     (1,1) double {mustBeInteger, mustBePositive} = 1
+            timesteps     (1,:) double {mustBeInteger, mustBePositive}
             lineNum       (1,1) double {mustBeInteger, mustBePositive} ...
                                 = ceil(length(obj.phaseCorrOpts.lineInds)/2)
         end
+        FtpSolver.checkTimesteps(timesteps, obj.source.fullRange(2));
         
         if lineNum > length(obj.phaseCorrOpts.lineInds)
             error("Selected line number exceeds the number of lines used " ...
@@ -1442,15 +1499,13 @@ methods (Access = public)
         refPeakVals = refLine(refPeakLocs);
 
         % detect the same line in the requested images
-        targetImages = firstTimestep:frameSkip:lastTimestep;
-        N = length(targetImages);
+        N = length(timesteps);
 
         currPeaksCell = cell(1, N);
         currLineCell = cell(1, N);
 
         for n = 1:N
-            timestep = targetImages(n);
-            img = obj.readImage(timestep);
+            img = obj.readImage(timesteps(n));
             img = FtpSolver.rectifyFrame(obj, img);
 
             [peakVals, peakLocs] = FtpSolver.detectFringePeaks(obj, img, lineInd);
@@ -1504,9 +1559,9 @@ methods (Access = public)
             scatter(currPeaksCell{i}(:,1), 1.05*currPeaksCell{i}(:,2), 'v', 'filled')
             if size(currPeaksCell{i}, 1) >= peakInd
                 scatter(currPeaksCell{i}(peakInd, 1), 1.05*currPeaksCell{i}(peakInd,2), 'v', 'filled', 'MarkerFaceColor', [0.47 0.9 0.19])
-                title("Frame " + num2str(targetImages(i)) + ": x_p = " + num2str(currPeaksCell{i}(peakInd, 1)) )
+                title("Frame " + num2str(timesteps(i)) + ": x_p = " + num2str(currPeaksCell{i}(peakInd, 1)) )
             else
-                title("Frame " + num2str(targetImages(i)) + ": peak " + num2str(peakInd) + " not detected")
+                title("Frame " + num2str(timesteps(i)) + ": peak " + num2str(peakInd) + " not detected")
             end
             hold off
             xlim(xLimit)
@@ -1514,23 +1569,27 @@ methods (Access = public)
         end
     end
 
-    function animate(obj, firstTimestep, lastTimestep, framerate, opts)
+    function animate(obj, timesteps, framerate, opts)
     % Animate the reconstructed surface or phase.
-    %   Plots the surface elevation or phase (or an array passed in opts.data) frame
-    %   by frame, with optional plane/mean/constant subtraction, NaN-frame
-    %   interpolation, smoothing and a time or frame annotation.
+    %   Plots the surface elevation or phase (or an array passed in opts.data)
+    %   frame by frame, with optional plane/mean/constant subtraction,
+    %   NaN-frame interpolation, smoothing and a time or frame annotation.
     %
-    %   Example: animate(1, 200, 24, quantity="phase")
-    %   In:  firstTimestep, lastTimestep - frame range ([] = to the end)
+    %   Example: animate(1:200, 24, quantity="phase")
+    %    Inputs:
+    %        timesteps          - timesteps to show ([] = all in memory).
+    %                             Refers to positions along the third
+    %                             dimension of opts.data when importing data.
     %        framerate          - playback rate (fps)
     %        opts               - name-value display options (data, ZLim,
     %                             view, colormap, camFPS, subtractPlane,
-    %                             subtractMean, smoothing, ...)
+    %                             subtractMean, smoothing, ...).
+    %                             The time label counts frameStep camera
+    %                             frames per timestep, 1 by default.
 
         arguments
             obj
-            firstTimestep                         = [];
-            lastTimestep                          = [];
+            timesteps               (1,:) double {mustBeInteger, mustBePositive} = [];
             framerate               (1,1) double  = 30;
             opts.quantity           (1,1) string ...
                 {mustBeMember(opts.quantity, ["elevation", "phase"])} ...
@@ -1543,7 +1602,7 @@ methods (Access = public)
             opts.subtractConst                    = [];
             opts.smoothing          (1,1) logical = false;
             opts.smoothingSigma     (1,1) double  = 2;
-            opts.annotStartTime     (1,1) double  = 0;
+            opts.annotStartTime           double {mustBeScalarOrEmpty} = [];
             opts.fillNanFrames      (1,1) logical = false;
             opts.ZLim               (1,2) double  = [0 0];
             opts.lightPosition      (1,3) double  = [1 1 5];
@@ -1556,8 +1615,8 @@ methods (Access = public)
             opts.colormap                         = [];
         end
 
-        [dataArray, xMesh, yMesh, meshUnits] = ...
-                    animationData(obj, firstTimestep, lastTimestep, opts);
+        [dataArray, xMesh, yMesh, meshUnits, timesteps] = ...
+                    animationData(obj, timesteps, opts);
 
         pauseTime = 1/framerate;
 
@@ -1624,6 +1683,13 @@ methods (Access = public)
                     timeFormat = "t = %.3f s";
                 end
             end
+            if isempty(opts.annotStartTime)
+                if opts.camFPS == 1
+                    opts.annotStartTime = timesteps(1);
+                else
+                    opts.annotStartTime = 0;
+                end
+            end
             timeString = sprintf(timeFormat, opts.annotStartTime);
             set(annotHndl, 'String', timeString)
         end
@@ -1639,11 +1705,8 @@ methods (Access = public)
             surfHndl(1).ZData = dataArray(:,:,i);
 
             if opts.showTime
-                if opts.camFPS == 1
-                    timeString = sprintf(timeFormat, opts.annotStartTime + (i - 1)*opts.frameStep);
-                else
-                    timeString = sprintf(timeFormat, opts.annotStartTime + (i - 1)*opts.frameStep/opts.camFPS);
-                end
+                elapsed = (timesteps(i) - timesteps(1))*opts.frameStep/opts.camFPS;
+                timeString = sprintf(timeFormat, opts.annotStartTime + elapsed);
                 set(annotHndl, 'String', timeString)
             end
 
@@ -1651,27 +1714,30 @@ methods (Access = public)
         end
     end
 
-    function exportVideo(obj, firstTimestep, lastTimestep, framerate, opts)
+    function exportVideo(obj, timesteps, framerate, opts)
     % Animate and export a video of the reconstructed surface or phase.
-    % Plots the surface elevation or phase (or an array passed in opts.data) frame
-    % by frame, with optional plane/mean/constant subtraction, NaN-frame
-    % interpolation, smoothing and a time or frame annotation. Exports to
-    % .mp4 format frame by frame if using the opts.fast option, or exports
-    % each frame to a .png image in a temporary folder for higher quality
-    % if opts.fast is off (default) and animates the images into a video at
-    % the end.
+    %   Plots the surface elevation or phase (or an array passed in
+    %   opts.data) frame by frame, with optional plane/mean/constant
+    %   subtraction, NaN-frame interpolation, smoothing and a time or frame
+    %   annotation. Exports to .mp4 format frame by frame if using the
+    %   opts.fast option, or exports each frame to a .png image in a
+    %   temporary folder for higher quality if opts.fast is off (default)
+    %   and animates the images into a video at the end.
     %
-    % Example: exportVideo(1, 200, 24, quantity="phase")
-    %   Inputs:
-    %        firstTimestep, lastTimestep - frame range ([] = to the end)
+    %   Example: exportVideo(1:200, 24, quantity="phase")
+    %    Inputs:
+    %        timesteps          - timesteps to show ([] = all in memory).
+    %                             Refers to positions along the third
+    %                             dimension of opts.data when importing data.
     %        framerate          - video framerate (fps)
     %        opts               - name-value display options (data, ZLim,
     %                             view, colormap, camFPS, subtractPlane,
-    %                             subtractMean, smoothing, ...)
+    %                             subtractMean, smoothing, ...).
+    %                             The time label counts frameStep camera
+    %                             frames per timestep, 1 by default.
         arguments
             obj
-            firstTimestep                         = [];
-            lastTimestep                          = [];
+            timesteps               (1,:) double {mustBeInteger, mustBePositive} = [];
             framerate               (1,1) double  = 30;
             opts.quantity           (1,1) string ...
                 {mustBeMember(opts.quantity, ["elevation", "phase"])} ...
@@ -1687,7 +1753,7 @@ methods (Access = public)
             opts.subtractConst                    = [];
             opts.smoothing          (1,1) logical = false;
             opts.smoothingSigma     (1,1) double  = 2;
-            opts.annotStartTime     (1,1) double  = 0;
+            opts.annotStartTime           double {mustBeScalarOrEmpty} = [];
             opts.fillNanFrames      (1,1) logical = false;
             opts.ZLim               (1,2) double  = [0 0];
             opts.lightPosition      (1,3) double  = [1 1 5];
@@ -1713,8 +1779,8 @@ methods (Access = public)
             mkdir(opts.saveAddr)
         end
 
-        [dataArray, xMesh, yMesh, meshUnits] = animationData(obj, firstTimestep, ...
-                                        lastTimestep, opts);
+        [dataArray, xMesh, yMesh, meshUnits, timesteps] = ...
+                    animationData(obj, timesteps, opts);
 
         videoFilename = fullfile(opts.saveAddr, (obj.caseID + ".mp4"));
 
@@ -1799,6 +1865,13 @@ methods (Access = public)
                     timeFormat = "t = %.3f s";
                 end
             end
+            if isempty(opts.annotStartTime)
+                if opts.camFPS == 1
+                    opts.annotStartTime = timesteps(1);
+                else
+                    opts.annotStartTime = 0;
+                end
+            end
             timeString = sprintf(timeFormat, opts.annotStartTime);
             set(annotHndl, 'String', timeString)
         end
@@ -1822,11 +1895,8 @@ methods (Access = public)
             surfHndl(1).ZData = dataArray(:,:,i);
 
             if opts.showTime
-                if opts.camFPS == 1
-                    timeString = sprintf(timeFormat, opts.annotStartTime + (i - 1)*opts.frameStep);
-                else
-                    timeString = sprintf(timeFormat, opts.annotStartTime + (i - 1)*opts.frameStep/opts.camFPS);
-                end
+                elapsed = (timesteps(i) - timesteps(1))*opts.frameStep/opts.camFPS;
+                timeString = sprintf(timeFormat, opts.annotStartTime + elapsed);
                 set(annotHndl, 'String', timeString)
             end
 
@@ -1862,30 +1932,31 @@ methods (Access = public)
         end
     end
 
-    function animateImages(obj, firstTimestep, lastTimestep, framerate)
+    function animateImages(obj, timesteps, framerate)
     % Preprocess then animate the image sequence.
         arguments
             obj
-            firstTimestep (1,1) double = obj.procOpts.solveRange(1)
-            lastTimestep (1,1) double = obj.procOpts.solveRange(2)
+            timesteps (1,:) double {mustBeInteger, mustBePositive} = obj.procOpts.timesteps
             framerate (1,1) double = 5
         end
+        FtpSolver.checkTimesteps(timesteps, obj.source.fullRange(2));
+
         figHndl = figure();
         axHndl = axes(figHndl);
 
         pauseTime = 1/framerate;
 
-        img = FtpSolver.preprocessFrame(obj, obj.readImage(firstTimestep));
+        img = FtpSolver.preprocessFrame(obj, obj.readImage(timesteps(1)));
 
         [values, edges] = histcounts(img, 'Normalization','cdf');
         maxThresh = 1.1*edges(find(values > 0.999, 1, 'first'));
         minThresh = edges(find(values > 0.001, 1, 'first'));
 
         imHndl = imshow(img, [minThresh maxThresh], 'Parent', axHndl);
-        title(num2str(firstTimestep))
+        title(num2str(timesteps(1)))
         pause(pauseTime)
 
-        for timestep = firstTimestep + 1:lastTimestep
+        for timestep = timesteps(2:end)
             if ~ishghandle(figHndl)
                 break
             end
@@ -1898,26 +1969,27 @@ methods (Access = public)
         end
     end
 
-    function animateRectifiedImages(obj, firstTimestep, lastTimestep, framerate, opts)
+    function animateRectifiedImages(obj, timesteps, framerate, opts)
     % Rectify (if possible) the image sequence and then animate without additional preprocessing.
         arguments
             obj
-            firstTimestep (1,1) double = obj.procOpts.solveRange(1)
-            lastTimestep (1,1) double = obj.procOpts.solveRange(2)
+            timesteps (1,:) double {mustBeInteger, mustBePositive} = obj.procOpts.timesteps
             framerate (1,1) double = 5
             opts.showDomains (1,1) logical = true
         end
+        FtpSolver.checkTimesteps(timesteps, obj.source.fullRange(2));
+
         figHndl = figure();
         axHndl = axes(figHndl);
 
         pauseTime = 1/framerate;
 
-        img = obj.readImage(firstTimestep);
+        img = obj.readImage(timesteps(1));
 
         [values, edges] = histcounts(img, 'Normalization','cdf');
         maxThresh = 1.1*edges(find(values > 0.999, 1, 'first'));
 
-        for timestep = firstTimestep:lastTimestep
+        for timestep = timesteps
             if ~ishghandle(figHndl)
                 break
             end
@@ -1925,7 +1997,7 @@ methods (Access = public)
             img = obj.readImage(timestep);
             img = FtpSolver.rectifyFrame(obj, img);
 
-            if timestep == firstTimestep
+            if timestep == timesteps(1)
                 imHndl = imshow(img, [0 maxThresh], 'Parent', axHndl);
                 if opts.showDomains
                     obj.overlayDomainRectangles(imHndl.Parent)
@@ -1952,7 +2024,8 @@ methods (Access = public)
     %        more than pi apart, with the residue boxes
     %   The left and right arrow keys step through the timesteps. The phase
     %   has no 2*pi correction.
-    %   Erases all results held in memory from a previous call to solve().
+    %   Erases all results held in memory from a previous call to solve(),
+    %   but keeps the diagnostics of that run.
         arguments
             obj
             timesteps (1,:) double {mustBeInteger, mustBePositive}
@@ -1961,20 +2034,25 @@ methods (Access = public)
             error("Fault detection runs only when the phase is unwrapped. " + ...
                 "Call setUnwrapping(true).")
         end
+        FtpSolver.checkTimesteps(timesteps, obj.source.fullRange(2));
 
-        % prepareRun() allocates the result stacks for the whole solve
-        % range and, with streaming on, replaces the result files. With a
-        % solve range of one frame and streaming off it allocates one frame
-        % and writes nothing.
-        solveRange = obj.procOpts.solveRange;
+        % prepareRun() allocates the result stacks for all of
+        % procOpts.timesteps and, with streaming on, replaces the result
+        % files. With a single timestep and streaming off it allocates one
+        % frame and writes nothing. It also resets the diagnostics, which
+        % writeCase() still needs for a streamed run.
+        solveTimesteps = obj.procOpts.timesteps;
         streaming = obj.outputConfig.streaming;
-        obj.procOpts.solveRange = timesteps([1 1]);
+        diagnosticsOfRun = obj.diagnostics;
+        obj.procOpts.timesteps = timesteps(1);
         obj.outputConfig.streaming = false;
 
         obj.prepareRun();
+        obj.allocateStacks([]);     % or writeCase() would save the NaN frame as a result
 
-        obj.procOpts.solveRange = solveRange;
+        obj.procOpts.timesteps = solveTimesteps;
         obj.outputConfig.streaming = streaming;
+        obj.diagnostics = diagnosticsOfRun;
         ctx = obj.frameContext();
 
         % run the frames up to the unwrapping
@@ -2093,7 +2171,7 @@ methods (Access = private)
         if ~obj.outputConfig.imageStorage ...
                 && ~obj.outputConfig.phaseStorage ...
                 && ~obj.outputConfig.elevStorage ...
-                && (diff(obj.procOpts.solveRange) + 1 > 1)
+                && ~isscalar(obj.procOpts.timesteps)
             error("All storage switches are off. Call setStoredOutputs().")
         end
 
@@ -2111,11 +2189,11 @@ methods (Access = private)
         obj.diagnostics.flaggedRegions = struct('timestep', {}, 'rects', {});
         obj.diagnostics.phaseCorrectionFailures = struct('timestep', {}, 'candidates', {});
         obj.diagnostics.solveTime = [];
+        obj.diagnostics.timesteps = obj.procOpts.timesteps;
 
         rf = obj.procOpts.resizeFactor;
         rf_o = obj.procOpts.resizeFactorOutput;
-        Nt = diff(obj.procOpts.solveRange) + 1;
-        bufferLength = obj.outputConfig.bufferLength;
+        timesteps = obj.procOpts.timesteps;
 
         % refresh coordinate mesh if running a case loaded from a .mat file
         if ~isfield(obj.worldCoords.mesh, 'xOrg')
@@ -2174,24 +2252,24 @@ methods (Access = private)
         end
 
         % preallocate stacks
-        if obj.outputConfig.streaming && Nt > bufferLength
-            obj.allocateStacks(bufferLength)
-        else
-            obj.allocateStacks(Nt)
+        nInMemory = numel(timesteps);
+        if obj.outputConfig.streaming
+            nInMemory = min(nInMemory, obj.outputConfig.bufferLength);
         end
+        obj.allocateStacks(timesteps(1:nInMemory))
 
         % when streaming, the result files are created now and filled one
         % buffer at a time during the run
         if obj.outputConfig.streaming
             [rowInds, colInds] = obj.outputInds();
             for quantity = obj.storedQuantities()
-                obj.createResultFile(quantity, [numel(rowInds), numel(colInds), Nt]);
+                obj.createResultFile(quantity, [numel(rowInds), numel(colInds)], timesteps);
             end
         end
     end
 
-    function allocateStacks(obj, nTimesteps)
-    % Preallocate the result stacks for nTimesteps.
+    function allocateStacks(obj, timesteps)
+    % Preallocate the result stacks for the given timesteps.
     %   Allocates a NaN-filled single-precision stack for every quantity
     %   whose output switch is on and clears the others.
 
@@ -2201,18 +2279,25 @@ methods (Access = private)
         NyStack = stackSize(1);
         NxStack = stackSize(2);
 
-        obj.phaseData.stack = [];
-        obj.elevData.stack  = [];
-        obj.imgData.stack   = [];
+        obj.phaseData.stack     = [];
+        obj.phaseData.timesteps = [];
+        obj.elevData.stack      = [];
+        obj.elevData.timesteps  = [];
+        obj.imgData.stack       = [];
+        obj.imgData.timesteps   = [];
+        nTimesteps = numel(timesteps);
 
         if obj.outputConfig.phaseStorage
             obj.phaseData.stack = nan(NyStack, NxStack, nTimesteps, 'single');
+            obj.phaseData.timesteps = timesteps;
         end
         if obj.outputConfig.elevStorage
             obj.elevData.stack = nan(NyStack, NxStack, nTimesteps, 'single');
+            obj.elevData.timesteps = timesteps;
         end
         if obj.outputConfig.imageStorage
             obj.imgData.stack = nan(NyImg, NxImg, nTimesteps, 'single');
+            obj.imgData.timesteps = timesteps;
         end
     end
 
@@ -2477,7 +2562,7 @@ methods (Access = private)
     end
 
     function processFrames(obj)
-    % Process the frames of solveRange and store the results in frame order.
+    % Process procOpts.timesteps and store the results in frame order.
     %   Frames are read in this function, up to procOpts.readAhead frames
     %   ahead of the workers. processFrame() takes each image to its phase
     %   and, without the temporal phase correction, its elevation. It runs
@@ -2488,8 +2573,8 @@ methods (Access = private)
     %   in this function, frame by frame, and finishFrame() then converts the
     %   phase to elevation on a worker.
 
-        solveRange = obj.procOpts.solveRange;
-        nFrames = diff(solveRange) + 1;
+        timesteps = obj.procOpts.timesteps;
+        nFrames = numel(timesteps);
         streaming = obj.outputConfig.streaming;
         bufferLength = obj.outputConfig.bufferLength;
         storeElev = obj.outputConfig.elevStorage;
@@ -2514,8 +2599,8 @@ methods (Access = private)
         results = cell(1, nFrames);     % processed frames waiting to be corrected or stored
         isComplete = false(1, nFrames); % the frame is ready to store
 
-        % next frame to read, process, correct and store (1 = first frame
-        % of solveRange)
+        % next frame to read, process, correct and store, as an index into
+        % timesteps
         nextRead = 1;
         nextProcess = 1;
         nextCorrect = 1;
@@ -2606,9 +2691,8 @@ methods (Access = private)
                     bufferIndex = bufferIndex + 1;
                 end
                 stackInd = stackInd + 1;
-                timestep = solveRange(1) + nextStore - 1;
-                obj.storeFrame(stackInd, timestep, results{nextStore});
-                obj.reportProgress(timestep);
+                obj.storeFrame(stackInd, timesteps(nextStore), results{nextStore});
+                obj.reportProgress(nextStore);
                 results{nextStore} = [];
                 nextStore = nextStore + 1;
                 progressed = true;
@@ -2645,14 +2729,14 @@ methods (Access = private)
 
             % read the next frame
             if canRead
-                images{nextRead} = obj.readImage(solveRange(1) + nextRead - 1);
+                images{nextRead} = obj.readImage(timesteps(nextRead));
                 nextRead = nextRead + 1;
                 continue
             end
 
             error("FtpSolver:stalled", ...
                 "Internal error: frame %d is neither being read nor processed.", ...
-                solveRange(1) + nextStore - 1)
+                timesteps(nextStore))
         end
 
         if streaming
@@ -2742,14 +2826,15 @@ methods (Access = private)
         end
     end
 
-    function reportProgress(obj, timestep)
-    % Print the number of the frame that was just stored.
+    function reportProgress(obj, frameInd)
+    % Print the timestep that was just stored, procOpts.timesteps(frameInd).
         if ~obj.outputConfig.reportProgressEnabled
             return
         end
-        textstring = sprintf('Processing image %5d...', timestep);
-        if timestep > obj.procOpts.solveRange(1)
-            textstringOld = sprintf('Processing image %5d...', timestep - 1);
+        timesteps = obj.procOpts.timesteps;
+        textstring = sprintf('Processing image %5d...', timesteps(frameInd));
+        if frameInd > 1
+            textstringOld = sprintf('Processing image %5d...', timesteps(frameInd - 1));
             fprintf(repmat('\b', 1, numel(textstringOld)))
             fprintf(textstring)
         else
@@ -2765,35 +2850,18 @@ methods (Access = private)
     %   reallocates the stacks for the next buffer unless this was the
     %   last one.
 
-        solveRange = obj.procOpts.solveRange;
+        timesteps = obj.procOpts.timesteps;
         bufferLength = obj.outputConfig.bufferLength;
-        nTimesteps = diff(solveRange) + 1;
-        nBuffers = ceil(nTimesteps / bufferLength);
         firstFrame = (bufferIndex - 1)*bufferLength + 1;     % frame index in the file
 
-        if obj.outputConfig.elevStorage
-            nInBuffer = size(obj.elevData.stack, 3);
-        else
-            nInBuffer = size(obj.phaseData.stack, 3);
-        end
-
         for quantity = obj.storedQuantities()
-            frames = obj.outputSubarray(quantity, solveRange(1), ...
-                solveRange(1) + nInBuffer - 1);
-            obj.writeFrames(quantity, frames, firstFrame);
+            obj.writeFrames(quantity, obj.outputSubarray(quantity), firstFrame);
         end
 
-        if bufferIndex == nBuffers
-            return
+        remaining = timesteps(firstFrame + bufferLength:end);
+        if ~isempty(remaining)
+            obj.allocateStacks(remaining(1:min(end, bufferLength)))
         end
-
-        % the last buffer holds whatever timesteps remain
-        if bufferIndex == nBuffers - 1
-            nextBufferLength = nTimesteps - bufferIndex*bufferLength;
-        else
-            nextBufferLength = bufferLength;
-        end
-        obj.allocateStacks(nextBufferLength)
     end
 
     function refreshAutoPeak(obj)
@@ -3966,8 +4034,8 @@ methods (Access = private)
         end
 
         obj.source.fullRange = [1, nFrames];
-        if isempty(obj.procOpts.solveRange)
-            obj.procOpts.solveRange = obj.source.fullRange;
+        if isempty(obj.procOpts.timesteps)
+            obj.procOpts.timesteps = 1:nFrames;
         end
     end
 
@@ -4393,11 +4461,13 @@ methods (Access = private)
         colInds = r(1) : min(Nx, r(1) + r(3));
     end
 
-    function createResultFile(obj, quantity, dims)
+    function createResultFile(obj, quantity, frameSize, timesteps)
     % Create an empty result file for one quantity, replacing any old one.
     %   The dataset is single precision and is not compressed. Attributes
-    %   record the units, the dataset frame index of the file's first
-    %   frame, the number of frames written so far and the dimension order.
+    %   record the units, the first and last timesteps of the run, the
+    %   number of frames written so far and the order of the array
+    %   dimensions. A second dataset, /timesteps, holds the timestep of
+    %   each frame.
         folder = obj.caseFolder();
         if ~isfolder(folder)
             mkdir(folder)
@@ -4408,7 +4478,9 @@ methods (Access = private)
         end
 
         dataset = "/" + quantity;
-        h5create(path, dataset, dims, 'Datatype', 'single');
+        h5create(path, dataset, [frameSize, numel(timesteps)], 'Datatype', 'single');
+        h5create(path, "/timesteps", numel(timesteps));
+        h5write(path, "/timesteps", timesteps(:));
 
         if quantity == "elevation"
             units = "mm";
@@ -4416,7 +4488,8 @@ methods (Access = private)
             units = "rad";
         end
         h5writeatt(path, dataset, "units", units);
-        h5writeatt(path, dataset, "firstTimestep", obj.procOpts.solveRange(1));
+        h5writeatt(path, dataset, "firstTimestep", timesteps(1));
+        h5writeatt(path, dataset, "lastTimestep", timesteps(end));
         h5writeatt(path, dataset, "framesWritten", 0);
         h5writeatt(path, dataset, "dimensionOrder", "MATLAB: [row, column, frame]. " + ...
             "Row-major readers such as h5py: [frame, column, row].");
@@ -4434,13 +4507,13 @@ methods (Access = private)
     end
 
     function checkResultFile(obj, quantity)
-    % Warn if a result file is missing or holds fewer frames than solveRange.
+    % Warn if a result file is missing or unfinished.
         path = obj.resultFilePath(quantity);
         if ~isfile(path)
             warning("Result file %s is missing. Run solve() first.", path)
             return
         end
-        nFrames = diff(obj.procOpts.solveRange) + 1;
+        nFrames = numel(h5read(path, "/timesteps"));
         framesWritten = h5readatt(path, "/" + quantity, "framesWritten");
         if framesWritten < nFrames
             warning("%s holds %d of %d frames; the run did not finish.", ...
@@ -4497,12 +4570,13 @@ methods (Access = private)
     % Save diagnostics to a .mat file.
         flaggedRegions = obj.diagnostics.flaggedRegions;
         phaseCorrectionFailures = obj.diagnostics.phaseCorrectionFailures;
+        timesteps = obj.diagnostics.timesteps;
         rectFormat = ['Each row of rects is [x y width height] in pixel ' ...
             'coordinates of the result arrays (x = column, y = row), in the ' ...
             'regionprops BoundingBox convention: a box covers columns ' ...
             'x+0.5 to x+width-0.5 and rows y+0.5 to y+height-0.5. timestep ' ...
-            'is the frame index in the dataset; frame k of the result files ' ...
-            'is timestep firstTimestep + k - 1.'];
+            'is the frame index in the dataset. Frame k of the result files ' ...
+            'is timesteps(k).'];
         candidateFormat = ['candidates in phaseCorrectionFailures holds ' ...
                            'whole-2*pi jump counts, one per sample '...
                            'point (temporal) or per correction line ' ...
@@ -4510,7 +4584,8 @@ methods (Access = private)
                            'where unusable.'];
         save(fullfile(obj.caseFolder(), obj.caseID + "_diagnostics.mat"), ...
                             'flaggedRegions', 'rectFormat', ...
-                            'phaseCorrectionFailures', 'candidateFormat')
+                            'phaseCorrectionFailures', 'candidateFormat', ...
+                            'timesteps')
     end
 
     function writeLog(obj)
@@ -4518,12 +4593,12 @@ methods (Access = private)
         sections = cell(0, 2);
 
         % ---- run ----
-        solveRange = obj.procOpts.solveRange;
-        nFrames = diff(solveRange) + 1;
+        timesteps = obj.diagnostics.timesteps;
+        nFrames = numel(timesteps);
         solveTime = obj.diagnostics.solveTime;
         nFlaggedFrames = numel(obj.diagnostics.flaggedRegions);
         entries = {
-            "First and last frame solved",   solveRange
+            "Timesteps solved",              FtpSolver.timestepText(timesteps)
             "Number of frames",              nFrames
             "Processing time (s)",           round(solveTime, 1)
             };
@@ -4831,27 +4906,24 @@ methods (Access = private)
         end
     end
 
-    function [dataArray, xMesh, yMesh, meshUnits] = ...
-                    animationData(obj, firstTimestep, lastTimestep, opts)
+    function [dataArray, xMesh, yMesh, meshUnits, timesteps] = ...
+                    animationData(obj, timesteps, opts)
         % Frames and coordinates shown by animate and exportVideo.
         %   data     - opts.data of the caller: {array} or {array, xMesh, yMesh};
         %              {} uses the stored result instead
         %   quantity - "elevation" or "phase", the stored result to use when data is {}
-        %   An empty firstTimestep or lastTimestep means the first or last
-        %   available frame.
+        %   Empty timesteps means every available frame.
         
         data = opts.data;
         quantity = opts.quantity;
         meshUnits = "(mm)";
         if ~isempty(data)
             dataArray = data{1};
-            if isempty(firstTimestep)
-                firstTimestep = 1;
+            if isempty(timesteps)
+                timesteps = 1:size(dataArray, 3);
             end
-            if isempty(lastTimestep)
-                lastTimestep = size(dataArray, 3);
-            end
-            dataArray = dataArray(:, :, firstTimestep:lastTimestep);
+            FtpSolver.checkTimesteps(timesteps, size(dataArray, 3));
+            dataArray = dataArray(:, :, timesteps);
             if numel(data) > 1
                 xMesh = data{2};
                 yMesh = data{3};
@@ -4862,38 +4934,22 @@ methods (Access = private)
         end
 
         if isempty(data)
-            if strcmpi(quantity, "elevation")
-                stack = obj.elevData.stack;
-            else
-                stack = obj.phaseData.stack;
-            end
-            if isempty(firstTimestep)
-                firstTimestep = obj.procOpts.solveRange(1);
-            end
-            if isempty(lastTimestep)
-                lastTimestep = obj.procOpts.solveRange(1) + size(stack, 3) - 1;
-            end
-    
-            if obj.outputConfig.streaming
-                % only the last buffer is in memory, and it ends at solveRange(2)
-                solveRange = obj.procOpts.solveRange;
-                bufferStart = solveRange(2) - size(stack, 3) + 1;
-                shown = bufferStart + [firstTimestep, lastTimestep] - solveRange(1);
-                warning("FtpSolver:streamedFrames", ...
-                    "Streaming is on, so only the last buffer (timesteps %d to %d) " + ...
-                    "is in memory. Timesteps are counted from the start of that buffer: " + ...
-                    "the frames shown are timesteps %d to %d. Use FtpSolver.readData() " + ...
-                    "to read other frames from the result file.", ...
-                    bufferStart, solveRange(2), shown(1), shown(2))
-            end
-
-            dataArray = obj.outputSubarray(quantity, firstTimestep, lastTimestep);
+            showAll = isempty(timesteps);
+            [dataArray, timesteps] = obj.outputSubarray(quantity, timesteps);
             [xMesh, yMesh] = obj.outputCoordinates();
 
             if isempty(dataArray)
                 error("No %s data to show. Call setStoredOutputs(%s=true) and run " + ...
-                    "solve(), and check that firstTimestep <= lastTimestep.", ...
-                    quantity, quantity)
+                    "solve().", quantity, quantity)
+            end
+
+            if showAll && obj.outputConfig.streaming ...
+                    && numel(timesteps) < numel(obj.diagnostics.timesteps)
+                warning("FtpSolver:streamedFrames", ...
+                    "Streaming is on, so only the last buffer (timesteps %s) " + ...
+                    "is in memory and shown. Use FtpSolver.readData() " + ...
+                    "to read other frames from the result file.", ...
+                    FtpSolver.timestepText(timesteps))
             end
         end
 
@@ -4905,7 +4961,9 @@ methods (Access = private)
             nanTimes(nanTimes == size(dataArray, 3)) = [];
 
             for i = 1:length(nanTimes)
-                dataArray(:,:,nanTimes(i)) = 0.5*(dataArray(:,:,nanTimes(i) - 1) + dataArray(:,:,nanTimes(i) + 1));
+                n = nanTimes(i);
+                w = (timesteps(n) - timesteps(n - 1)) / (timesteps(n + 1) - timesteps(n - 1));
+                dataArray(:,:,n) = (1 - w)*dataArray(:,:,n - 1) + w*dataArray(:,:,n + 1);
             end
         end
 
@@ -5004,10 +5062,12 @@ methods (Access = private, Static)
         output.refScaled    = [];
         output.ref          = [];
         output.stack        = [];
+        output.timesteps    = [];   % timestep of each frame in stack
     end
 
     function output = defaultPhaseData()
         output.stack            = [];
+        output.timesteps        = [];   % timestep of each frame in stack
         output.refComplexCoeffs = [];
         output.bandpassFilter   = [];
         output.fourierPadding   = [0, 0];
@@ -5016,7 +5076,8 @@ methods (Access = private, Static)
     end
 
     function output = defaultElevData()
-        output.stack    = [];
+        output.stack     = [];
+        output.timesteps = [];  % timestep of each frame in stack
     end
 
     function output = defaultFringe()
@@ -5051,7 +5112,7 @@ methods (Access = private, Static)
     end
 
     function output = defaultProcOpts()
-        output.solveRange           = [];
+        output.timesteps            = []; % timesteps to process
         output.unwrapping           = true;
         output.unwrapMarginOrg      = []; % [marginX marginY], RAW frame
         output.unwrapMargin         = []; % [marginX marginY], COMP frame
@@ -5114,6 +5175,7 @@ methods (Access = private, Static)
     output.phaseCorrectionFailures = struct('timestep', {}, 'candidates', {});
         output.flaggedRegions = struct('timestep', {}, 'rects', {});
         output.solveTime = [];
+        output.timesteps = [];  % timesteps of the last run, procOpts.timesteps may have changed since
     end
 
     function [xd, yd] = distortPixels(intrinsics, x, y)
@@ -5278,6 +5340,28 @@ methods (Access = private, Static)
         scaling = temp.Frames{camInd}.Scales;
         scaling.X.SlopeOrg = scaling.X.Slope;
         scaling.Y.SlopeOrg = scaling.Y.Slope;
+    end
+
+    function checkTimesteps(timesteps, nAvailable)
+    % Raise an error unless timesteps are unique, ascending and available.
+        if isempty(timesteps) || any(diff(timesteps) <= 0) || timesteps(end) > nAvailable
+            error("FtpSolver:invalidTimesteps", ...
+                "Timesteps must be unique, in ascending order and between 1 and %d.", nAvailable)
+        end
+    end
+
+    function s = timestepText(timesteps)
+    % Timesteps as first:step:last, or just the first and last if irregular.
+        step = unique(diff(timesteps));
+        if isempty(timesteps)
+            s = "none";
+        elseif isscalar(timesteps)
+            s = string(timesteps);
+        elseif isscalar(step)
+            s = sprintf("%d:%d:%d", timesteps(1), step, timesteps(end));
+        else
+            s = sprintf("%d to %d, irregularly spaced", timesteps(1), timesteps(end));
+        end
     end
 
     function p = absolutePath(p)
