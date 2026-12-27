@@ -88,11 +88,13 @@ methods (Access = public)
     %                       in file-name order.
     %
     %   Scale, exactly one of the two is required:
-    %   camCalibPath      - camera calibration, a DaVis .xml file or a .mat
-    %                       file holding a pinhole calibration (intrinsics
-    %                       and extrinsics). The images are rectified to a
-    %                       view straight down onto the reference plane,
-    %                       and coordinates are in mm.
+    %   camCalibPath      - camera calibration, a DaVis .xml file (pinhole or
+    %                       polynomial) or a .mat file with a pinhole
+    %                       calibration made in MATLAB or OpenCV (see the
+    %                       camera calibration section of the README for
+    %                       details). The images are rectified to a view
+    %                       straight down onto the reference plane, and
+    %                       coordinates are in mm.
     %   mmPerPixel        - scale of the images when there is no camera
     %                       calibration. mmPerPixel=1 gives coordinates in
     %                       pixels.
@@ -177,12 +179,10 @@ methods (Access = public)
         hasScale = ~isnan(opts.mmPerPixel);
         hasCalib = strlength(opts.camCalibPath) > 0;
         if ~hasScale && ~hasCalib
-            error("FtpSolver:noScale", ...
-                "Give a scale: a camera calibration (camCalibPath) or " + ...
+            error("Give a scale: a camera calibration (camCalibPath) or " + ...
                 "mmPerPixel. mmPerPixel=1 gives coordinates in pixels.")
         elseif hasScale && hasCalib
-            error("FtpSolver:twoScales", ...
-                "Give either camCalibPath or mmPerPixel, not both. The " + ...
+            error("Give either camCalibPath or mmPerPixel, not both. The " + ...
                 "camera calibration sets its own scale.")
         end
 
@@ -197,6 +197,7 @@ methods (Access = public)
 
         if strlength(opts.camCalibPath) > 0
             obj.readCameraCalibration(opts.camCalibPath, opts.camCalibInd);
+            obj.checkCalibImageSize();
         end
 
         if ~isempty(obj.procOpts.burntPixelMask)
@@ -452,8 +453,7 @@ methods (Access = public)
         end
         obj.procOpts.parallaxCorrection = state;
         if state && ~isfield(obj.cameraCalib, 'intrinsics')
-            warning("FtpSolver:parallaxCorrectionWithoutPinhole", ...
-                "No pinhole camera calibration is loaded. Parallax error " + ...
+            warning("No pinhole camera calibration is loaded. Parallax error " + ...
                 "correction is skipped until one is read.")
         end
     end
@@ -1093,8 +1093,7 @@ methods (Access = public)
         FtpSolver.checkTimesteps(timesteps, obj.source.fullRange(2));
         [inMemory, stackInds] = ismember(timesteps, stored.timesteps);
         if ~all(inMemory)
-            error("FtpSolver:notInMemory", ...
-                "Timestep %d is not in memory, which holds timesteps %s.", ...
+            error("Timestep %d is not in memory, which holds timesteps %s.", ...
                 timesteps(find(~inMemory, 1)), FtpSolver.timestepText(stored.timesteps))
         end
 
@@ -2246,8 +2245,7 @@ methods (Access = private)
         if obj.procOpts.parallaxCorrection && obj.outputConfig.elevStorage ...
                 && isfield(obj.cameraCalib, 'intrinsics') ...
                 && ~obj.procOpts.unwrapping
-            warning("FtpSolver:parallaxCorrectionWithoutUnwrap", ...
-                "Parallax error correction is on but unwrapping is disabled. " + ...
+            warning("Parallax error correction is on but unwrapping is disabled. " + ...
                 "The unwrap margin is not masked and is included in the resampling.")
         end
 
@@ -2734,8 +2732,7 @@ methods (Access = private)
                 continue
             end
 
-            error("FtpSolver:stalled", ...
-                "Internal error: frame %d is neither being read nor processed.", ...
+            error("Internal error: frame %d is neither being read nor processed.", ...
                 timesteps(nextStore))
         end
 
@@ -2819,8 +2816,7 @@ methods (Access = private)
 
         pool = backgroundPool();
         if nWorkers > pool.NumWorkers
-            warning("FtpSolver:fewerWorkers", ...
-                "The background pool has %d workers. Using %d workers instead of %d.", ...
+            warning("The background pool has %d workers. Using %d workers instead of %d.", ...
                 pool.NumWorkers, pool.NumWorkers, nWorkers)
             nWorkers = pool.NumWorkers;
         end
@@ -4110,7 +4106,9 @@ methods (Access = private)
         [~, ~, ext] = fileparts(calibPath);
 
         if strcmpi(ext, '.mat')
-            obj.cameraCalib = load(calibPath);
+            calib = load(calibPath);
+            FtpSolver.checkPinholeVariables(calib, calibPath);
+            obj.cameraCalib = calib;
             obj.cameraCalib.type = "pinhole";
 
             imSize = obj.cameraCalib.intrinsics.ImageSize;
@@ -4173,8 +4171,15 @@ methods (Access = private)
                 obj.worldCoords.scaling.Y.Unit = 'mm';
                 obj.worldCoords.scaling.X.Offset = offSetX;
                 obj.worldCoords.scaling.Y.Offset = offSetY;
+            else
+                error("Calibration %d in %s is neither a pinhole nor a " + ...
+                    "polynomial calibration.", camInd, calibPath)
             end
             obj.cameraCalib.type = calibType;
+        else
+            error("Cannot read the camera calibration %s. It must be a " + ...
+                    "DaVis .xml file or a .mat file with the variables " + ...
+                    "intrinsics and extrinsics.", calibPath)
         end
 
         obj.cameraCalib.path = FtpSolver.absolutePath(calibPath);
@@ -4226,26 +4231,41 @@ methods (Access = private)
             FtpSolver.distortPixels(obj.cameraCalib.intrinsics, xUndist, yUndist);
     end
 
-    function checkBurntPixelMask(obj, mask)
-    % Throw an error if the size of the burnt pixel mask does not match the image.
-        % size [rows cols] of the camera image, from the calibration.
+    function sz = calibImageSize(obj)
+    % Size [rows cols] of the raw camera image according to the calibration.
+    %   Empty when there is no camera calibration.
         switch lower(obj.cameraCalib.type)
             case "pinhole"
                 sz = obj.cameraCalib.intrinsics.ImageSize;
             case "polynomial"
                 sz = flip(obj.cameraCalib.orgSize);     % stored as [width height]
             otherwise
-                if ~isempty(obj.imgData.refRaw)
-                    sz = size(obj.imgData.refRaw);
-                else
-                    sz = [];
-                end
+                sz = [];
+        end
+    end
+
+    function checkCalibImageSize(obj)
+    % Throw an error if the calibration was made for another image size.
+    %   Call it while imgData.refRaw still holds the unrectified image.
+        szCalib = obj.calibImageSize();
+        szImage = size(obj.imgData.refRaw, [1 2]);
+        if ~isequal(szCalib, szImage)
+            error("The camera calibration is for images of %dx%d pixels " + ...
+                "(rows x columns) but the reference image is %dx%d.", ...
+                szCalib(1), szCalib(2), szImage(1), szImage(2))
+        end
+    end
+
+    function checkBurntPixelMask(obj, mask)
+    % Throw an error if the size of the burnt pixel mask does not match the image.
+        sz = obj.calibImageSize();
+        if isempty(sz) && ~isempty(obj.imgData.refRaw)
+            sz = size(obj.imgData.refRaw);
         end
 
         if ~isempty(mask) && ~isempty(sz) && ~isequal(size(mask), sz)
-            error("FtpSolver:burntPixelMaskSize", ...
-                "burntPixelMask is %dx%d but the camera image is %dx%d.", ...
-                size(mask), sz)
+            error("burntPixelMask is %dx%d but the camera image is %dx%d.", ...
+                size(mask, 1), size(mask, 2), sz(1), sz(2))
         end
     end
 
@@ -4970,8 +4990,7 @@ methods (Access = private)
 
             if showAll && obj.outputConfig.streaming ...
                     && numel(timesteps) < numel(obj.diagnostics.timesteps)
-                warning("FtpSolver:streamedFrames", ...
-                    "Streaming is on, so only the last buffer (timesteps %s) " + ...
+                warning("Streaming is on, so only the last buffer (timesteps %s) " + ...
                     "is in memory and shown. Use FtpSolver.readData() " + ...
                     "to read other frames from the result file.", ...
                     FtpSolver.timestepText(timesteps))
@@ -5212,6 +5231,36 @@ methods (Access = private, Static)
         output.timesteps = [];  % timesteps of the last run, procOpts.timesteps may have changed since
     end
 
+    function checkPinholeVariables(calib, calibPath)
+    % Throw an error if a .mat camera calibration lacks what the solver needs.
+    %   calib - struct returned by load()
+        missingVars = setdiff(["intrinsics", "extrinsics"], fieldnames(calib));
+        if ~isempty(missingVars)
+            error("The camera calibration %s has no variable named %s. It " + ...
+                "must hold intrinsics (cameraIntrinsics) and extrinsics " + ...
+                "(rigidtform3d).", calibPath, join(missingVars, " or "))
+        end
+        % a cameraParameters object has the same intrinsic properties
+        if ~isa(calib.intrinsics, 'cameraIntrinsics') ...
+                && ~isa(calib.intrinsics, 'cameraParameters')
+            error("intrinsics in %s is a %s. It must be a cameraIntrinsics " + ...
+                "object.", calibPath, class(calib.intrinsics))
+        end
+        if ~isa(calib.extrinsics, 'rigidtform3d')
+            error("extrinsics in %s is a %s. It must be a rigidtform3d " + ...
+                "object.", calibPath, class(calib.extrinsics))
+        end
+        if isempty(calib.intrinsics.ImageSize)
+            error("intrinsics in %s has no ImageSize.", calibPath)
+        end
+        % distortPixels applies at most three radial coefficients
+        if numel(calib.intrinsics.RadialDistortion) > 3
+            error("intrinsics in %s has %d radial distortion coefficients. " + ...
+                "At most three are supported.", calibPath, ...
+                numel(calib.intrinsics.RadialDistortion))
+        end
+    end
+
     function [xd, yd] = distortPixels(intrinsics, x, y)
     % Apply the lens distortion of a cameraIntrinsics object to pixel coordinates.
     %   (x, y) are one-based pixel coordinates in the undistorted image,
@@ -5379,8 +5428,7 @@ methods (Access = private, Static)
     function checkTimesteps(timesteps, nAvailable)
     % Raise an error unless timesteps are unique, ascending and available.
         if isempty(timesteps) || any(diff(timesteps) <= 0) || timesteps(end) > nAvailable
-            error("FtpSolver:invalidTimesteps", ...
-                "Timesteps must be unique, in ascending order and between 1 and %d.", nAvailable)
+            error("Timesteps must be unique, in ascending order and between 1 and %d.", nAvailable)
         end
     end
 

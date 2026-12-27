@@ -97,11 +97,13 @@ end
 %   dataPath      Any one file of the image sequence. All files with the
 %                 same extension in its folder are taken as frames.
 %
-%   camCalibPath  A pinhole or polynomial type camera calibration. Each
-%                 image is undistorted and rectified to a view straight
-%                 down onto the reference plane, and pixel positions are
-%                 given world coordinates based on the units used in the
-%                 calibration.
+%   camCalibPath  A camera calibration. This is either a LaVision DaVis
+%                 .xml file (pinhole or polynomial), as used here, or a
+%                 .mat file with a pinhole calibration made in MATLAB or
+%                 OpenCV. The README describes how to make the .mat file.
+%                 Each image is undistorted and rectified to a view
+%                 straight down onto the reference plane, and pixel
+%                 positions are given world coordinates in mm.
 %
 %   compRect      The computational domain, [x y width height] in pixels
 %                 of the rectified image. Everything outside it is ignored,

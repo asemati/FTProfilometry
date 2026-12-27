@@ -37,7 +37,7 @@ end
 
 fID = fopen(filePath, 'r', 'l');
 if fID < 0
-    error('readCine:fileOpen', 'Could not open "%s".', filePath);
+    error('Could not open "%s".', filePath);
 end
 closeFile = onCleanup(@() fclose(fID));
 
@@ -58,7 +58,7 @@ numOffsets = toRead(end) - toRead(1) + 1;
 fseek(fID, layout.offImageOffsets + 8*(toRead(1) - 1), 'bof');
 offsets = fread(fID, numOffsets, 'int64');
 if numel(offsets) ~= numOffsets
-    error('readCine:truncated', 'The frame offset table in "%s" is incomplete.', filePath);
+    error('The frame offset table in "%s" is incomplete.', filePath);
 end
 frameOffsets = offsets(toRead - toRead(1) + 1);
 
@@ -82,7 +82,7 @@ function layout = readHeader(fID, filePath)
 
 fileType = fread(fID, 2, 'uint8=>char')';
 if ~strcmp(fileType, 'CI')
-    error('readCine:notCine', '"%s" is not a Phantom cine file.', filePath);
+    error('"%s" is not a Phantom cine file.', filePath);
 end
 
 fseek(fID, 4, 'bof');
@@ -105,19 +105,15 @@ switch compression
     case 0
         % grey or interpolated colour, told apart by biBitCount below
     case 1
-        error('readCine:unsupportedFormat', ...
-            '"%s" is JPEG-compressed, which readCine does not support.', filePath);
+        error('"%s" is JPEG-compressed, which readCine does not support.', filePath);
     case 2
-        error('readCine:colourImage', ...
-            '"%s" holds raw colour (Bayer) images; readCine reads monochrome cines only.', filePath);
+        error('"%s" holds raw colour (Bayer) images; readCine reads monochrome cines only.', filePath);
     otherwise
-        error('readCine:unsupportedFormat', ...
-            '"%s" has an unrecognised compression code (%d).', filePath, compression);
+        error('"%s" has an unrecognised compression code (%d).', filePath, compression);
 end
 
 if layout.width <= 0 || biHeight <= 0
-    error('readCine:unsupportedFormat', ...
-        '"%s" has an image size of %d by %d, which readCine does not support.', ...
+    error('"%s" has an image size of %d by %d, which readCine does not support.', ...
         filePath, layout.width, biHeight);
 end
 layout.height = biHeight;
@@ -132,11 +128,9 @@ switch biCompression
                 layout.bitsPerPixel = 16;
                 layout.pixelFormat = 'uncompressed 16-bit';
             case {24, 48}
-                error('readCine:colourImage', ...
-                    '"%s" holds colour images; readCine reads monochrome cines only.', filePath);
+                error('"%s" holds colour images; readCine reads monochrome cines only.', filePath);
             otherwise
-                error('readCine:unsupportedFormat', ...
-                    '"%s" has %d bits per pixel, which readCine does not support.', ...
+                error('"%s" has %d bits per pixel, which readCine does not support.', ...
                     filePath, biBitCount);
         end
         layout.bottomUp = true;   % uncompressed frames are stored bottom row first
@@ -149,15 +143,13 @@ switch biCompression
         layout.pixelFormat = '12-bit packed';
         layout.bottomUp = false;
     otherwise
-        error('readCine:unsupportedFormat', ...
-            '"%s" has an unrecognised pixel format (biCompression = %d).', ...
+        error('"%s" has an unrecognised pixel format (biCompression = %d).', ...
             filePath, biCompression);
 end
 
 numPixels = layout.width*layout.height;
 if mod(numPixels*layout.bitsPerPixel, 8) ~= 0
-    error('readCine:unsupportedFormat', ...
-        '"%s": a %d-by-%d frame at %d bits per pixel is not a whole number of bytes.', ...
+    error('"%s": a %d-by-%d frame at %d bits per pixel is not a whole number of bytes.', ...
         filePath, layout.width, layout.height, layout.bitsPerPixel);
 end
 layout.bytesPerFrame = numPixels*layout.bitsPerPixel/8;
@@ -169,12 +161,11 @@ function frames = checkFrames(frames, imageCount)
 
 if ~isnumeric(frames) || ~isreal(frames) || ~isvector(frames) ...
         || any(frames ~= round(frames))
-    error('readCine:frames', 'frames must be a vector of frame indices.');
+    error('frames must be a vector of frame indices.');
 end
 frames = double(frames(:));
 if any(frames < 1 | frames > imageCount)
-    error('readCine:frames', ...
-        'Frame indices must be between 1 and %d (the number of frames in the file).', ...
+    error('Frame indices must be between 1 and %d (the number of frames in the file).', ...
         imageCount);
 end
 
@@ -223,7 +214,7 @@ function [annotationSize, imageSize] = readFrameLayout(fID, frameOffset)
 fseek(fID, frameOffset, 'bof');
 annotationSize = fread(fID, 1, 'uint32');
 if isempty(annotationSize) || annotationSize < 8
-    error('readCine:corruptFile', 'Invalid frame annotation at byte %d.', frameOffset);
+    error('Invalid frame annotation at byte %d.', frameOffset);
 end
 fseek(fID, frameOffset + annotationSize - 4, 'bof');
 imageSize = fread(fID, 1, 'uint32');
@@ -234,8 +225,7 @@ end
 function checkImageSize(imageSize, layout)
 
 if isempty(imageSize) || imageSize ~= layout.bytesPerFrame
-    error('readCine:frameSize', ...
-        ['A frame holds %d bytes, but a %d-by-%d %s frame needs %d; ' ...
+    error(['A frame holds %d bytes, but a %d-by-%d %s frame needs %d; ' ...
          'padded rows are not supported.'], ...
         imageSize, layout.width, layout.height, layout.pixelFormat, layout.bytesPerFrame);
 end
@@ -257,7 +247,7 @@ end
 
 [stored, count] = fread(fID, numFrames*valuesPerFrame, precision, skipBytes);
 if count ~= numFrames*valuesPerFrame
-    error('readCine:truncated', 'The file ended before all requested frames were read.');
+    error('The file ended before all requested frames were read.');
 end
 
 end

@@ -20,7 +20,10 @@
 
 %% 1. Paths and data
 % The zip file holds the calibration images and the heights of the planes
-% as NetCDF, together with the camera calibration .xml file.
+% as NetCDF, together with the camera calibration .xml file from LaVision
+% DaVis. For your own measurements, a pinhole calibration made in MATLAB or
+% OpenCV can be used instead, saved as a .mat file. See the section "Camera
+% calibration" in the README.
 
 workDir       = "path/to/workingDirectory"; % folder containing the .nc and .xml files
 

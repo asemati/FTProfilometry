@@ -19,7 +19,7 @@ results to disk.
 - **Two phase-to-height calibration models:** Takeda's model (`takeda`) and a pixel-wise polynomial fit (`polynomial`).
 - **Two phase-correction strategies:** spatial and temporal, for handling uncertainty in the absolute phase. 
 - **Multiple input formats:** standard image formats (`.png`, `.tiff`, `.bmp`, `.jpg`), plus Phantom `.cine` and LaVision DaVis `.set` and `.im7`.
-- **Camera calibration support**: reads pinhole and polynomial camera calibrations for image rectification and mapping to world coordinates.
+- **Camera calibration support**: reads pinhole and polynomial calibrations from LaVision DaVis (`.xml`), and pinhole calibrations made in MATLAB or OpenCV (`.mat`), for image rectification and mapping to world coordinates.
 - **Parallax correction**: corrects the height field so that each grid point holds the surface height at that point, not at the point displaced by the camera's slanted line of sight.
 - **Automatic phase fault detection**: detects residues in the phase (usually from steep gradients or debris on the surface), unwraps around them so their errors do not propagate, and records the affected regions per timestep in `diagnostics.flaggedRegions`. 
 - **Visualization and export:** animate the surface or phase, export videos, and save result fields in HDF5 format.
@@ -52,7 +52,7 @@ For Phantom `.cine` files, the reader uses the MEX file `unpackCinePixels`. The 
 demoCase = FtpSolver("demoCase", ...              % case ID must be a valid MATLAB variable name
     refPath       = "path/to/reference.tif", ...  % flat reference fringe image
     dataPath      = "path/to/data.tif", ...       % fringe image sequence
-    camCalibPath  = "path/to/cam/calib.xml", ...  % camera calibration path
+    camCalibPath  = "path/to/cam/calib.xml", ...  % camera calibration, .xml (DaVis) or .mat (MATLAB, OpenCV)
     resizeFactor  = 1, ...                        % rescale factor, between 0 and 1
     compRect      = [100 100 1000 600] ...        % computational domain (X, Y, Width, Height)
     );    
@@ -104,7 +104,68 @@ and so governs the size of everything that comes out of a run: the surface and p
 stacks and the coordinate meshes. A 1000×600 computational
 domain therefore produces output arrays slightly under 500×300 at the default setting. Call `setGeometry(resizeFactorOutput=1)` to keep the full grid.
 
-## Calibration
+## Camera calibration
+
+The camera calibration is given to the constructor as `camCalibPath`. Two file types are accepted:
+
+| File   | Source                 | Camera models        |
+|--------|------------------------|----------------------|
+| `.mat` | MATLAB, OpenCV or other| Pinhole              |
+| `.xml` | LaVision DaVis         | Pinhole, polynomial  |
+
+If you have no camera calibration, give the image scale with `mmPerPixel` instead.
+
+### Pinhole calibration in a `.mat` file
+
+The file must hold two variables with exactly these names:
+
+| Variable     | Type               | Contents                                                        |
+|--------------|--------------------|-----------------------------------------------------------------|
+| `intrinsics` | `cameraIntrinsics` | Focal length, principal point, lens distortion and image size.  |
+| `extrinsics` | `rigidtform3d`     | Transformation from world to camera coordinates, in mm.         |
+
+The solver takes the world plane Z = 0 as the undisturbed surface. The extrinsics must therefore come from an image of the calibration target lying in the plane of that surface. `ImageSize` in the intrinsics must match the raw camera images.
+
+Checkerboard coordinates usually have x to the right and y down, which makes z point away from the camera. The world coordinates are still correct in that case, but the rectified images are mirrored. The examples below change the sign of y to avoid this.
+
+**From MATLAB**, with `cameraParams` from the Camera Calibrator app or `estimateCameraParameters`:
+
+```matlab
+squareSize = 10;    % checkerboard square size in mm
+img = imread("path/to/target_on_surface.tif");
+
+intrinsics = cameraParams.Intrinsics;
+[imagePoints, boardSize] = detectCheckerboardPoints(img);
+worldPoints = generateCheckerboardPoints(boardSize, squareSize);
+worldPoints(:,2) = -worldPoints(:,2);       % y up, z towards the camera
+
+extrinsics = estimateExtrinsics(undistortPoints(imagePoints, intrinsics), ...
+                                worldPoints, intrinsics);
+save("cameraCalibration.mat", "intrinsics", "extrinsics")
+```
+
+**From OpenCV**, export the results of `calibrateCamera` and `solvePnP` from Python. The object points given to `solvePnP` should be in mm, with the sign of y changed as above:
+
+```python
+from scipy.io import savemat
+savemat("opencvCalibration.mat", {"K": K, "dist": dist, "rvec": rvec, "tvec": tvec})
+```
+
+Then convert them in MATLAB:
+
+```matlab
+cv = load("opencvCalibration.mat");
+imageSize = [2304 2640];                    % rows, columns
+
+% also converts the principal point from zero-based to one-based pixels
+intrinsics = cameraIntrinsicsFromOpenCV(cv.K, cv.dist, imageSize);
+extrinsics = rigidtform3d(rotvec2mat3d(cv.rvec), cv.tvec);
+save("cameraCalibration.mat", "intrinsics", "extrinsics")
+```
+
+`dist` should hold the five coefficients `(k1, k2, p1, p2, k3)` that `calibrateCamera` returns by default. OpenCV's fisheye and rational distortion models are not supported.
+
+## Phase-to-height calibration
 
 The phase-to-height conversion uses one of two models:
 
@@ -115,6 +176,14 @@ The phase-to-height conversion uses one of two models:
 
 The calibration is built from a stack of reference planes at known heights (`heightVec`) and **requires the solver to be run at full resolution**
 (`resizeFactor = 1`, `resizeFactorOutput = 1`). Run `prepForCalibration()` before `solve()` to set these parameters automatically. Calibration coefficients can be saved and loaded with `writePolyCalibration()` and `setElevModelPoly()`.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/profilometryCalibration_dark.gif">
+    <source media="(prefers-color-scheme: light)" srcset="assets/profilometryCalibration_light.gif">
+    <img alt="Fringe pattern on a plane moved through known heights" src="assets/profilometryCalibration_light.gif" width="350">
+  </picture>
+</p>
 
 ## Key methods
 
