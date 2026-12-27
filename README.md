@@ -1,4 +1,5 @@
 # FTProfilometry
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24716355.svg)](https://doi.org/10.5281/zenodo.24716355)
 
 FTProfilometry provides `FtpSolver`, a MATLAB class that reconstructs
 surface elevation fields from sequences of fringe-pattern images using
@@ -33,7 +34,7 @@ results to disk.
 
 ### Third-party dependencies
 
-- [**LaVision `readimx` library**](https://www.lavision.de/en/downloads/software/matlab_add_ons.php), required only if reading directly from DaVis ``.im7`` or ``.set`` files.
+- [**LaVision readimx library**](https://www.lavision.de/en/downloads/software/matlab_add_ons.php), required only if reading directly from DaVis ``.im7`` or ``.set`` files.
 
 ## Installation
 
@@ -86,13 +87,13 @@ doing the calibration tutorial first.
 
 ## Typical workflow
 
-1. **Construct** the solver with a reference image, a data sequence, and geometry/scaling
+1. Construct the solver with a reference image, a data sequence, and geometry/scaling
    parameters.
-2. **Define the computational domain** with `drawCompDomain()` to restrict processing to the region of interest.
-3. **(Optional) Calibrate** the phase-to-height model.
-4. **Solve** with `solve()` to demodulate, unwrap, phase-correct, and convert to height
+2. Define the computational domain with `drawCompDomain()` to restrict processing to the region of interest.
+3. (Optional) Calibrate the phase-to-height model.
+4. Call `solve()` to demodulate, unwrap, phase-correct, and convert to height
    for every frame.
-5. **Inspect and export** using `animate()` and `writeCase()`.
+5. Inspect and export using `animate()` and `writeCase()`.
 
 ## Resolution
 

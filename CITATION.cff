@@ -4,6 +4,7 @@ type: software
 title: "FTProfilometry"
 abstract: "MATLAB implementation of Fourier transform profilometry for measuring the topography of free liquid surfaces."
 version: "1.0"
+doi: 10.5281/zenodo.24716354
 date-released: 2026-12-01
 license: MIT
 repository-code: "https://github.com/asemati/FTProfilometry"
