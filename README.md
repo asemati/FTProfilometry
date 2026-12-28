@@ -52,7 +52,7 @@ For Phantom `.cine` files, the reader uses the MEX file `unpackCinePixels`. The 
 demoCase = FtpSolver("demoCase", ...              % case ID must be a valid MATLAB variable name
     refPath       = "path/to/reference.tif", ...  % flat reference fringe image
     dataPath      = "path/to/data.tif", ...       % fringe image sequence
-    camCalibPath  = "path/to/cam/calib.xml", ...  % camera calibration, .xml (DaVis) or .mat (MATLAB, OpenCV)
+    camCalibPath  = "path/to/cam/calib.xml", ...  % camera calibration, .xml or .mat
     resizeFactor  = 1, ...                        % rescale factor, between 0 and 1
     compRect      = [100 100 1000 600] ...        % computational domain (X, Y, Width, Height)
     );    
