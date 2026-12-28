@@ -178,11 +178,7 @@ The calibration is built from a stack of reference planes at known heights (`hei
 (`resizeFactor = 1`, `resizeFactorOutput = 1`). Run `prepForCalibration()` before `solve()` to set these parameters automatically. Calibration coefficients can be saved and loaded with `writePolyCalibration()` and `setElevModelPoly()`.
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/profilometryCalibration_dark.gif">
-    <source media="(prefers-color-scheme: light)" srcset="assets/profilometryCalibration_light.gif">
-    <img alt="Fringe pattern on a plane moved through known heights" src="assets/profilometryCalibration_light.gif" width="350">
-  </picture>
+  <img alt="Fringe pattern on a plane moved through known heights" src="assets/profilometryCalibration.gif" width="350">
 </p>
 
 ## Key methods
