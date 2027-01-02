@@ -214,7 +214,7 @@ The frames to read can be any ascending list, counted from 1 at the start of
 the file. If timesteps `501:2:599` were solved, frame 2 of the file is timestep
 503. `timesteps` holds the timestep of each frame in `elev`, and `fullSize` is
 the size of the whole array in the file. Outside MATLAB, the timesteps can be
-read from the `/timesteps` dataset in each file. The mean and standard deviation
+read from the `/timesteps` dataset in each `.h5` file. The mean and standard deviation
 of each field are stored as attributes of the corresponding HDF5 file.
 
 The class object itself, minus the surface and phase data, is written to a
